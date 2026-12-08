@@ -240,7 +240,11 @@ What the workbook holds:
 | Pivot | pivot table: one row per unit, columns = total crop and harvested in each period (tick more fields in the list on the right) |
 | Chart data (hidden) | the numbers of the charts |
 
-- Reports must be cumulative (each covers the whole crop area). 81 + other codes = remaining, 82 = harvested.
+- 81 + other codes = remaining, 82 = harvested.
+- A later report may be **cumulative** (made on the whole crop area; its 82 = everything harvested so far) or
+  **incremental** (made on the cane that was remaining in the report before; its 82 = only the new harvest).
+  The tool sees which one it is from the area, shows the numbers and asks `Is that right?`. Press Enter when the
+  sentence describes how the report was made; type `n` when it does not.
 - A code other than 81 and 82 gets its own column, e.g. `282 on 12-01-2026`. You may rename it; the next workbook keeps your title.
 - You may change titles, widths and notes in the visible sheets. Do not delete sheets.
 
@@ -253,7 +257,8 @@ Messages:
 | `WARNING: ... row(s) ... no crop in this report` / `... new in this report` | a unit disappeared or is new | check the boundary and report |
 | `NOTE: boundary polygons overlap each other ...` | overlapping units; crop is counted once | fix the boundary if it matters |
 | `NOTE: ... of crop lie outside every boundary polygon ...` | crop outside the units, row `(outside the boundary)` | check the boundary |
-| `ERROR: this report looks INCREMENTAL, not cumulative ...` | the file holds only the cane still standing | use the cumulative report |
+| `NOTE: this report is INCREMENTAL ...` | the report covers only the cane that was remaining before; the earlier harvest is carried over | nothing, if that is how the report was made |
+| `ERROR: cannot tell whether this report is cumulative or incremental ...` | its area is neither the whole crop nor the remaining cane | check the report and L1; or run with `--report-kind` |
 | `ERROR: the previous workbook already contains the report of ...` | this date is in it already | give the workbook of the report before |
 | `ERROR: the report date ... is earlier than the last report ...` | wrong order | add reports in date order |
 | `ERROR: ... the unit must stay the same` / `projection must stay the same` / `levels must stay the same` | a setting differs from the previous workbook | use the same setting |

@@ -366,7 +366,7 @@ def test_question_mode_first_report_then_only_the_new_report(tmp_path, monkeypat
     text1 = capsys.readouterr().out
     assert "1) Boundary layer" not in text1 or "This folder already holds a season" not in text1
     # second report: the folder remembers the season, so only the report (and the name of class 282) is asked
-    left = typed(monkeypatch, ["", str(r2), "", "Cloud", str(tmp_path), "two", "", ""])
+    left = typed(monkeypatch, ["", str(r2), "", "Cloud", str(tmp_path), "two", "", "", ""])     # Start, kind, close
     hs.main(["--ask"])
     text2 = capsys.readouterr().out
     assert list(left) == []
@@ -381,7 +381,7 @@ def test_question_mode_first_report_then_only_the_new_report(tmp_path, monkeypat
     assert close(rows2[-1][h2.index("Total Harvested Crop (15-01-2026)")], want_ha, 1e-6)
     # third report: the same report given again by mistake is refused; Enter keeps the name 'Cloud' ... but this
     # report has no 282, so no name question at all
-    left = typed(monkeypatch, ["", str(r2), str(r3), "", str(tmp_path), "three", "", ""])
+    left = typed(monkeypatch, ["", str(r2), str(r3), "", str(tmp_path), "three", "", "", ""])
     hs.main(["--ask"])
     text3 = capsys.readouterr().out
     assert list(left) == [] and "That report is already in the workbook" in text3 and "Name for class" not in text3
@@ -431,7 +431,7 @@ def test_edit_at_start_keeps_every_answer(tmp_path, monkeypatch, capsys):
     assert meta["unit"] == "hectares" and meta["reports"][0]["date"] == "2026-01-06"
     # the short way for the next report has the same three ways
     r2 = report(tmp_path / "r_2026-01-15.gpkg", crops, harvest_classes(crops, step_rule(800)))
-    left = typed(monkeypatch, ["", str(r2), "", str(tmp_path), "two", "e", "", "2026-01-16", "", "", "", ""])
+    left = typed(monkeypatch, ["", str(r2), "", str(tmp_path), "two", "e", "", "2026-01-16", "", "", "", "", ""])
     hs.main(["--ask"])
     text = capsys.readouterr().out
     assert list(left) == [] and f"[{r2}]" in text and "[two]" in text
@@ -613,16 +613,64 @@ def test_same_date_and_earlier_date_rejected(tmp_path):
         run(tmp_path, bp, ["region", "block"], rps[1], "2026-01-20", "x.xlsx", outs[2])
 
 
-def test_incremental_report_rejected(tmp_path):
+def test_incremental_reports_give_the_same_table_as_cumulative_ones(tmp_path, monkeypatch, capsys):
+    """An incremental report covers only the cane that was remaining before; its 82 is the harvest since then.
+    The season built from incremental reports must equal the season built from cumulative ones."""
     bp = boundary(tmp_path / "b.gpkg")
     crops = crop_squares()
-    cls = harvest_classes(crops, step_rule(700))
-    r1 = report(tmp_path / "r1.gpkg", crops, cls)
-    _, _, o1 = run(tmp_path, bp, ["region", "block"], r1, "2026-01-05", "s1.xlsx")
-    rest = [g for g, c in zip(crops, cls) if c == 81]                 # only what was still standing
-    inc = report(tmp_path / "inc.gpkg", rest, harvest_classes(rest, step_rule(1200)))
-    with pytest.raises(pc.UserError, match="looks INCREMENTAL"):
-        run(tmp_path, bp, ["region", "block"], inc, "2026-01-15", "s2.xlsx", o1)
+    limits, dates = (500, 900, 1500), ("2026-01-05", "2026-01-15", "2026-01-25")
+    classes = [harvest_classes(crops, step_rule(x)) for x in limits]
+    cum, inc = [], []
+    for i, cls in enumerate(classes):
+        cum.append(report(tmp_path / f"cum{i}.gpkg", crops, cls))
+        if i == 0:
+            inc.append(cum[0])
+        else:                                            # only what was still standing in the report before
+            keep = [k for k, c in enumerate(classes[i - 1]) if c == 81]
+            inc.append(report(tmp_path / f"inc{i}.gpkg", [crops[k] for k in keep], [classes[i][k] for k in keep]))
+    outs = {}
+    for name, files in (("cum", cum), ("inc", inc)):
+        prev = None
+        for i, (f, d) in enumerate(zip(files, dates)):
+            res, txt, prev = run(tmp_path, bp, ["region", "block"], f, d, f"{name}{i}.xlsx", prev)
+            if i:
+                assert res["kind"] == ("incremental" if name == "inc" else "cumulative")
+                assert ("this report is INCREMENTAL" in txt) == (name == "inc")
+                assert res["check_ok"] and "negative harvest" not in txt
+        outs[name] = prev
+    hc, rc_, _ = stats_table(outs["cum"])
+    hi, ri, _ = stats_table(outs["inc"])
+    assert hc == hi and len(rc_) == len(ri)
+    for a_row, b_row in zip(rc_, ri):
+        assert a_row[:2] == b_row[:2]
+        assert all(close(x, y, 1e-9) for x, y in zip(a_row[2:], b_row[2:]) if x is not None)
+    assert all(v >= 0 for r in ri for v in r[3:6])                       # no negative period
+    (_, vc), (_, vi) = hidden(outs["cum"]), hidden(outs["inc"])
+    assert vc.keys() == vi.keys()                                        # rows harvested early stay in the table
+    meta, _ = hidden(outs["inc"])
+    assert [r["kind"] for r in meta["reports"]] == ["first", "incremental", "incremental"]
+    # the kind can be forced, and a wrong forced kind shows up as the old negative period
+    _, txt, _ = run(tmp_path, bp, ["region", "block"], inc[1], dates[1], "forced.xlsx", tmp_path / "inc0.xlsx",
+                    report_kind="cumulative")
+    assert "went DOWN" in txt or "total crop area changed" in txt
+    # an area that fits neither the whole crop nor the remaining cane, nearer to the remaining: the tool asks
+    part = [k for k, c in enumerate(classes[0]) if c == 81][::2]
+    odd = report(tmp_path / "odd.gpkg", [crops[k] for k in part], [classes[1][k] for k in part])
+    with pytest.raises(pc.UserError, match="--report-kind cumulative or --report-kind incremental"):
+        run(tmp_path, bp, ["region", "block"], odd, dates[1], "odd.xlsx", tmp_path / "inc0.xlsx")
+    # detection on plain numbers
+    assert hs.detect_kind(1000.0, 1000.0, 100.0, 0.0005) == ("cumulative", True)
+    assert hs.detect_kind(900.0, 1000.0, 100.0, 0.0005) == ("incremental", True)
+    assert hs.detect_kind(950.0, 1000.0, 100.0, 0.0005)[1] is False
+    assert hs.detect_kind(999.9, 1000.0, 0.2, 0.0005)[1] is False        # almost nothing harvested before: both fit
+    # question mode says what it sees and takes 'n' as the other kind
+    facts = {"report": 900.0, "previous_total": 1000.0, "previous_harvested": 100.0, "previous_remaining": 900.0,
+             "previous_date": "2026-01-05", "unit": pc.get_unit("acres")}
+    typed(monkeypatch, [""])
+    assert hs.ask_kind("incremental", True, facts) == "incremental"
+    typed(monkeypatch, ["n"])
+    assert hs.ask_kind("incremental", True, facts) == "cumulative"
+    assert "covers only the cane that was REMAINING before" in capsys.readouterr().out
 
 
 def test_total_change_and_new_rows_warned(tmp_path):
@@ -1044,7 +1092,7 @@ def test_question_mode(tmp_path):
     # second report: the previous run's answers are the defaults, the last workbook is offered as previous
     rp2 = report(tmp_path / "Harvest_2026-01-20_x.gpkg", crops, harvest_classes(crops, step_rule(900)), field="cls")
     # ('n' at "Add the next report to this season?" asks for all the questions again)
-    answers = ["n", str(bp), "", "", "", "", "", str(rp2), "", "", "", "", "", "", "", ""]
+    answers = ["n", str(bp), "", "", "", "", "", str(rp2), "", "", "", "", "", "", "", "", ""]   # last: the report kind
     code, txt = ask(answers)
     assert code == 0, txt
     assert "This folder already holds a season:" in txt and "A previous run was found:" in txt

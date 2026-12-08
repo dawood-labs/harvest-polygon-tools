@@ -287,9 +287,15 @@ The last row is `Totals` (the percentages are computed from the totals).
 
 ### Rules
 
-- Reports must be **cumulative**: every report covers the whole crop area, so each row's total stays the same.
-  A change of more than 0.01 % (and more than 0.01 of the unit) gives a WARNING with the rows.
-  A report whose total looks like only the previous remaining area (an incremental file) is refused.
+- A report after the first one is either **cumulative** or **incremental**; both are accepted:
+  - cumulative: it covers the whole crop area again, and its class 82 is everything harvested so far;
+  - incremental: it covers only the cane that was remaining in the report before (this is what the
+    post-processing tool gives when the previous remaining-cane layer is used as L1), and its class 82 is only the
+    harvest since then. The tool adds it to what was harvested before and keeps the total crop area of the season.
+  The tool tells the two apart by the area of the report (the whole crop, or the whole crop minus what was harvested
+  before) and says which one it took. Question mode shows the numbers and asks to confirm. With flags, give
+  `--report-kind cumulative` or `--report-kind incremental` when the area fits neither.
+  A change of a row's area of more than 0.01 % (and more than 0.01 of the unit) gives a WARNING with the rows.
 - A harvested area that goes down gives a negative period value: it is written as it is, highlighted, with a WARNING.
 - Combinations without crop (zero-area slivers of a GIS intersection) are left out; the result says how many.
 - Crop outside every boundary polygon is kept in a row `(outside the boundary)` (when more than 0.001 of the unit).

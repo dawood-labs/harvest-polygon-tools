@@ -9,7 +9,9 @@ Inputs
              unit inwards; every distinct combination of the chosen values is one row of the table.
   REPORT   : one harvest report (polygons with a class field, `predicted` by default): 81 = remaining
              cane, 82 = harvested, any other code is kept as its own column and counted as remaining.
-             Reports are cumulative: every report covers the whole crop area.
+             A report after the first one may be CUMULATIVE (it covers the whole crop again; its 82 is
+             everything harvested so far) or INCREMENTAL (it covers only the cane that was remaining in the
+             report before; its 82 is the harvest since then). The tool tells them apart by the area.
   PREVIOUS : the workbook this tool wrote for the report before (optional). Its history is read from a
              very hidden sheet, so old reports are never recomputed.
 Steps
@@ -20,8 +22,8 @@ Steps
      edge is intersected. Crop outside every boundary polygon is kept as "(outside the boundary)".
   3. Areas per row and class code, in the chosen unit, full precision; rounded only for display.
   4. The new report is added to the history of the previous workbook (checks: same unit, projection and
-     level fields; the date is new and later; the total crop area per row stays the same; a file that
-     looks incremental is refused) and the workbook is written: Dashboard, Stats, Pivot (a real
+     level fields; the date is new and later; cumulative or incremental is told from the area and, for an
+     incremental report, the harvest of the earlier reports is carried over) and the workbook is written: Dashboard, Stats, Pivot (a real
      pivot table on Stats), the hidden sheet with the numbers of the charts, hidden data sheet.
   5. Written under a temporary name and swapped in at the end.
 
@@ -2040,11 +2042,39 @@ def check_previous(meta, levels, unit, area_crs, date, boundary):
     return notes
 
 
+KIND_TOL = 0.0005            # a report "equals" a previous area when it is within 0.05 % of the crop
+KINDS = ("cumulative", "incremental")
+
+
+def detect_kind(file_total, prev_total, prev_harvested, eps):
+    """Is the new report cumulative or incremental? Returns (kind, sure).
+
+    cumulative   it covers the WHOLE crop again; its class 82 is everything harvested so far
+    incremental  it covers only the cane that was still remaining in the report before; its class 82 is only
+                 what was harvested since then (this is what the post-processing gives when the previous
+                 remaining-cane layer is used as L1)
+    The area tells them apart: the whole crop, or the whole crop minus what was harvested before. `sure` is False
+    when the area fits both (almost nothing was harvested before) or fits neither."""
+    tol = max(KIND_TOL * prev_total, eps)
+    fits_all = abs(file_total - prev_total) <= tol
+    fits_rem = abs(file_total - (prev_total - prev_harvested)) <= tol
+    if fits_all and not fits_rem:
+        return "cumulative", True
+    if fits_rem and not fits_all:
+        return "incremental", True
+    nearer = "cumulative" if abs(file_total - prev_total) <= abs(file_total - (prev_total - prev_harvested)) else "incremental"
+    return nearer, False
+
+
 def run(boundary, levels, report, date, out, previous=None, utm=None, unit=None, class_field=None,
         allow_non_utm=False, pivot=True, boundary_layer=None, report_layer=None, workers=None,
-        class_names=None, code_map=None):
+        class_names=None, code_map=None, report_kind="auto", confirm_kind=None):
     """levels = [{'field': name, 'title': title}] from the largest unit inwards; date = 'YYYY-MM-DD';
-    class_names = {code: name} for the codes other than 81 / 82 (a name replaces the code in the headers)."""
+    class_names = {code: name} for the codes other than 81 / 82 (a name replaces the code in the headers);
+    report_kind = 'auto', 'cumulative' or 'incremental' (see detect_kind); confirm_kind(kind, sure, facts) -> kind
+    lets question mode ask the user."""
+    if report_kind not in ("auto",) + KINDS:
+        raise UserError("report kind must be auto, cumulative or incremental")
     pc.start_clock()
     t0 = time.time()
     unit = pc.get_unit(unit)
@@ -2138,7 +2168,7 @@ def run(boundary, levels, report, date, out, previous=None, utm=None, unit=None,
     save_last_run(info)
     try:
         res = _run(boundary, levels, report, date, out, previous, area_crs, unit, class_field, pivot, workers,
-                   prev_meta, prev_values, labels, notes, warns, assume, t0, code_map)
+                   prev_meta, prev_values, labels, notes, warns, assume, t0, code_map, report_kind, confirm_kind)
     except KeyboardInterrupt:
         save_last_run(dict(info, status="interrupted"))
         raise
@@ -2150,7 +2180,8 @@ def run(boundary, levels, report, date, out, previous=None, utm=None, unit=None,
 
 
 def _run(boundary, levels, report, date, out, previous, area_crs, unit, class_field, pivot, workers,
-         prev_meta, prev_values, labels, notes, warns, assume, t0, code_map=None):
+         prev_meta, prev_values, labels, notes, warns, assume, t0, code_map=None, report_kind="auto",
+         confirm_kind=None):
     fields = [lv["field"] for lv in levels]
     code_map = dict(code_map or {})
     if code_map:
@@ -2198,6 +2229,7 @@ def _run(boundary, levels, report, date, out, previous, area_crs, unit, class_fi
     eps = 0.5 * 10 ** -unit.decimals
 
     # ---- checks against the previous workbook
+    kind = "cumulative"
     values = {k: dict(v) for k, v in prev_values.items()}
     reports = list(prev_meta["reports"]) if prev_meta else []
     if prev_meta:
@@ -2206,14 +2238,28 @@ def _run(boundary, levels, report, date, out, previous, area_crs, unit, class_fi
         prev_h = sum(v.get(pd_, {}).get(HARVEST, 0.0) for v in prev_values.values())
         prev_T = sum(prev_tot.values())
         prev_R = prev_T - prev_h
-        d_tot, d_rem = abs(file_total - prev_T), abs(file_total - prev_R)
-        if prev_h > 0 and d_tot > 0.05 * prev_T and d_rem < 0.02 * prev_T:
+        kind, sure = detect_kind(file_total, prev_T, prev_h, eps)
+        facts = {"report": file_total, "previous_total": prev_T, "previous_harvested": prev_h,
+                 "previous_remaining": prev_R, "previous_date": pd_, "unit": unit}
+        if report_kind in KINDS:
+            kind = report_kind
+        elif confirm_kind is not None:
+            kind = confirm_kind(kind, sure, facts)
+        elif not sure and prev_h > eps and kind == "incremental":
             raise UserError(
-                f"this report looks INCREMENTAL, not cumulative: its total area {pc.area_text(file_total, unit)} "
-                f"{unit.text} equals (within 2 %) the area that was still remaining on {dmy(pd_)} "
-                f"({pc.area_text(prev_R, unit)}) and not to the total crop area ({pc.area_text(prev_T, unit)}). "
-                f"This tool needs cumulative reports, which cover the whole crop area every time (81 + 82 = the "
-                f"whole crop). Use the cumulative report of {dmy(date)}.")
+                f"cannot tell whether this report is cumulative or incremental: its area is "
+                f"{pc.area_text(file_total, unit)} {unit.text}; the whole crop on {dmy(pd_)} was "
+                f"{pc.area_text(prev_T, unit)} and the cane still remaining was {pc.area_text(prev_R, unit)}. "
+                f"A cumulative report covers the whole crop, an incremental one only the remaining cane. "
+                f"Say which it is with --report-kind cumulative or --report-kind incremental.")
+        if kind == "incremental":
+            n = (f"this report is INCREMENTAL: it covers only the cane that was remaining on {dmy(pd_)} "
+                 f"({pc.area_text(prev_R, unit)} {unit.text}). Its class 82 is the harvest since then; the "
+                 f"{pc.area_text(prev_h, unit)} {unit.text} harvested before are carried over.")
+            print(f"NOTE: {n}")
+            notes.append(n)
+            # what each row should hold now = what was remaining there before
+            prev_tot = {k: prev_tot[k] - prev_values[k].get(pd_, {}).get(HARVEST, 0.0) for k in prev_tot}
         now_tot = {k: sum(v.values()) for k, v in rep["values"].items()}
         if sum(rep["outside"].values()):
             now_tot[OUTSIDE_KEY] = sum(rep["outside"].values())
@@ -2222,7 +2268,8 @@ def _run(boundary, levels, report, date, out, previous, area_crs, unit, class_fi
             a, b = prev_tot.get(k, 0.0), now_tot.get(k, 0.0)
             if abs(b - a) > TOTAL_TOL_ABS and abs(b - a) > TOTAL_TOL_REL * max(abs(a), abs(b)):
                 changed.append((k, a, b))
-        gone = [k for k in prev_tot if prev_tot[k] >= eps and now_tot.get(k, 0.0) < eps]
+        gone = [k for k in prev_tot if prev_tot[k] >= eps and now_tot.get(k, 0.0) < eps]      # (incremental: rows
+        # that were fully harvested before have nothing remaining, so they are not in this list)
         new = [k for k in now_tot if now_tot[k] >= eps and prev_tot.get(k, 0.0) < eps]
         if gone:
             warn(warns, f"{pc.plural(len(gone), 'row')} of the previous workbook {'has' if len(gone) == 1 else 'have'} "
@@ -2238,15 +2285,31 @@ def _run(boundary, levels, report, date, out, previous, area_crs, unit, class_fi
             more = f" and {len(changed) - 10} more" if len(changed) > 10 else ""
             warn(warns, f"the total crop area changed since {dmy(pd_)} (more than 0.01 %) in "
                         f"{pc.plural(len(changed), 'row')}: " + "; ".join(items) + more
-                 + ". Cumulative reports should keep each row's total; check the report.")
+                 + (". An incremental report should cover exactly what was remaining in each row; check the report."
+                    if kind == "incremental" else
+                    ". Cumulative reports should keep each row's total; check the report."))
 
     # ---- add this report
-    for k, v in rep["values"].items():
-        values.setdefault(k, {})[date] = dict(v)
+    now = {k: dict(v) for k, v in rep["values"].items()}
     if rep["outside"]:
-        values.setdefault(OUTSIDE_KEY, {})[date] = dict(rep["outside"])
-    reports.append({"date": date, "codes": rep["codes"], "file": file_sig(report), "class_field": class_field,
-                    "total": file_total})
+        now[OUTSIDE_KEY] = dict(rep["outside"])
+    carried = 0.0
+    if prev_meta and kind == "incremental":
+        # stored like a cumulative report: harvested so far = harvested before + harvested in this report, so every
+        # later step (periods, totals, dashboard) works the same for both kinds
+        for k, v in prev_values.items():
+            before = v.get(pd_, {}).get(HARVEST, 0.0)
+            if before:
+                row = now.setdefault(k, {})
+                row[HARVEST] = row.get(HARVEST, 0.0) + before
+                carried += before
+    for k, v in now.items():
+        values.setdefault(k, {})[date] = v
+    codes = list(rep["codes"])
+    if carried and HARVEST not in codes:
+        codes = sorted(codes + [HARVEST], key=natural_key)
+    reports.append({"date": date, "codes": codes, "file": file_sig(report), "class_field": class_field,
+                    "total": file_total, "kind": kind if prev_meta else "first"})
     reports.sort(key=lambda r: r["date"])
     tab = Table3(values, reports, levels, labels, unit, rep["all_keys"])
     tab.levels_titles = [lv["title"] for lv in levels]
@@ -2287,10 +2350,11 @@ def _run(boundary, levels, report, date, out, previous, area_crs, unit, class_fi
     # ---- result
     tot = tab.totals()
     table_total = tot["total"]
-    diff = table_total - file_total
-    ok = abs(diff) <= max(CHECK_TOL_REL * abs(file_total), 10 ** -unit.decimals)
+    expected = file_total + carried                    # an incremental report + what was harvested before
+    diff = table_total - expected
+    ok = abs(diff) <= max(CHECK_TOL_REL * abs(expected), 10 ** -unit.decimals)
     res = {"written": str(written), "out": str(out), "totals": tot, "file_total": file_total, "table_total": table_total,
-           "check_ok": ok, "rows": len(tab.keys), "left_out": len(tab.left_out), "left_out_area": tab.left_out_area,
+           "check_ok": ok, "kind": kind, "carried": carried, "rows": len(tab.keys), "left_out": len(tab.left_out), "left_out_area": tab.left_out_area,
            "outside": outside_now, "warnings": warns, "notes": notes, "dates": tab.dates, "facts": facts,
            "values": values, "codes": rep["codes"], "unit": unit.key}
     print_result(tab, res, unit, area_crs, written, previous, levels, time.time() - t0, rep)
@@ -2325,11 +2389,19 @@ def print_result(tab, res, unit, area_crs, written, previous, levels, seconds, r
     for c in tab.other[tab.dates[-1]]:
         v = tot["other"][(c, tab.dates[-1])]
         table.append((f"    of which code {c} (counted as remaining)", a(v), p(v)))
-    diff = res["table_total"] - res["file_total"]
-    pct = 100 * diff / res["file_total"] if res["file_total"] else 0.0
-    check = [("  Report total (all polygons)", a(res["file_total"])),
-             ("  Table total (all rows)", a(res["table_total"])),
+    expected = res["file_total"] + res.get("carried", 0.0)
+    diff = res["table_total"] - expected
+    pct = 100 * diff / expected if expected else 0.0
+    check = [("  Report total (all polygons)", a(res["file_total"]))]
+    if res.get("kind") == "incremental":
+        check += [("  + harvested before this report (carried over)", a(res.get("carried", 0.0))),
+                  ("  = whole crop", a(expected))]
+    check += [("  Table total (all rows)", a(res["table_total"])),
              ("  Difference", a(diff), f"({abs(pct):.4f} %)  {'OK' if res['check_ok'] else 'CHECK'}")]
+    if len(tab.dates) > 1:
+        check.extend(pc.wrap_rows(
+            "Report kind: incremental (covers only the cane remaining in the report before)." if res.get("kind") == "incremental"
+            else "Report kind: cumulative (covers the whole crop again)."))
     if res["outside"] > 0:
         check.extend(pc.wrap_rows(f"Crop outside the boundary: {a(res['outside'])} {unit.text}"
                                   + (f" (row '{OUTSIDE}')." if tab.outside else " (too small for a row).")))
@@ -2692,6 +2764,28 @@ def ask_class_names(report, class_field, previous, given=None, code_map=None):
     return names
 
 
+def ask_kind(kind, sure, facts):
+    """Question mode: say what the area of the new report shows and let the user confirm the kind."""
+    u = facts["unit"]
+
+    def a(v):
+        return pc.area_text(v, u)
+    print(f"\n   This report covers {a(facts['report'])} {u.text}. On {dmy(facts['previous_date'])} the whole crop was "
+          f"{a(facts['previous_total'])} and the cane still remaining was {a(facts['previous_remaining'])}.")
+    if kind == "incremental":
+        print("   So it covers only the cane that was REMAINING before: its class 82 is the harvest since then,")
+        print("   and it is added to what was harvested before.")
+        q = "   Is that right (the report was made on the previous remaining cane)?"
+    else:
+        print("   So it covers the WHOLE crop again: its class 82 is everything harvested so far.")
+        q = "   Is that right (the report was made on the whole crop area)?"
+    if not sure:
+        print("   NOTE: the area does not match exactly, so please check before you answer.")
+    if pc.ask_yes_no(q, True):
+        return kind
+    return "cumulative" if kind == "incremental" else "incremental"
+
+
 def next_report(last):
     """The short way for the second and later reports of a season: this folder's last run finished and its
     workbook is still there, so only the new report is asked; boundary, levels, titles, projection and unit
@@ -2832,6 +2926,9 @@ def main(argv=None):
     ap.add_argument("--report", help="harvest report of this date (.shp, .gpkg, .geojson or .json)")
     ap.add_argument("--report-layer", default=None, help="layer of the report file when it has several")
     ap.add_argument("--class-field", default=None, help="class field of the report (default: predicted)")
+    ap.add_argument("--report-kind", default="auto", choices=("auto",) + KINDS,
+                    help="cumulative = the report covers the whole crop again; incremental = it covers only the cane "
+                         "that was remaining in the report before (default: auto, told from the area)")
     ap.add_argument("--harvested-code", default=None, help="the class that means harvested when it is not 82 "
                     "(first report of a season; later reports take it from the previous workbook)")
     ap.add_argument("--remaining-code", default=None, help="the class that means remaining cane when it is not 81")
@@ -2864,7 +2961,8 @@ def main(argv=None):
             if ans is None:
                 ans = pc.ask_all(interactive, defaults)
             if ans:
-                run(**ans, pivot=not a.no_pivot, workers=a.workers)
+                run(**ans, pivot=not a.no_pivot, workers=a.workers, report_kind=a.report_kind,
+                    confirm_kind=ask_kind)
         except KeyboardInterrupt:
             print("\nStopped.")
         except SystemExit as e:
@@ -2920,7 +3018,8 @@ def main(argv=None):
         res = run(Path(pc.clean_path(a.boundary)), levels, report, d.isoformat(), out,
                   Path(pc.clean_path(a.previous)) if a.previous else None, utm, unit, a.class_field,
                   a.allow_non_utm, not a.no_pivot, a.boundary_layer, a.report_layer, a.workers,
-                  parse_class_names(a.class_names), make_code_map(a.harvested_code, a.remaining_code))
+                  parse_class_names(a.class_names), make_code_map(a.harvested_code, a.remaining_code),
+                  a.report_kind)
         if res and not res["check_ok"]:
             sys.exit(3)
     except UserError as e:
