@@ -541,7 +541,13 @@ def test_negative_period_written_and_warned(tmp_path):
     assert res["warnings"]
 
 
-def test_slivers_left_out_and_outside_row(tmp_path):
+def rep_units(bp):
+    import pyogrio
+    t = pyogrio.read_dataframe(bp, read_geometry=False)
+    return len(t[["region", "block"]].drop_duplicates())
+
+
+def test_units_without_crop_are_zero_rows_and_outside_row(tmp_path):
     sliver = (B(2000, 0, 2000.0001, 1000), ("East", "Sliver"))       # no crop inside
     bp = boundary(tmp_path / "b.gpkg", extra=[sliver, (B(5000, 5000, 5100, 5100), ("Far", "Empty"))])
     crops = crop_squares(0, 0, 2400, 2000)                            # a strip of crop east of every unit
@@ -549,14 +555,39 @@ def test_slivers_left_out_and_outside_row(tmp_path):
     res, txt, out = run(tmp_path, bp, ["region", "block"], rp, "2026-01-10", "s.xlsx")
     header, rows, _ = stats_table(out)
     names = [r[0] for r in rows]
-    assert hs.OUTSIDE in names and "East" not in names and "Far" not in names
-    assert res["left_out"] == 2 and "Left out: combinations without crop" in txt
+    # every unit of the boundary layer is a row, also the two without crop: the table can be compared with the
+    # boundary layer line by line
+    assert hs.OUTSIDE in names and "East" in names and "Far" in names
+    assert res["no_crop"] == 2 and res["left_out"] == 0 and "of which without crop in any report (zeros)" in txt
+    for name in ("East", "Far"):
+        r = rows[names.index(name)]
+        assert r[2] == 0 and r[3] == 0 and r[-2] is None and r[-1] is None      # zeros, no percentage
+    assert res["rows"] - 1 == rep_units(bp)                                       # all units + the outside row
     ref, ref_out = reference(bp, ["region", "block"], rp)
     out_row = rows[names.index(hs.OUTSIDE)]
     assert close(out_row[2], sum(ref_out.values()), 1e-5) and out_row[2] > 1
     total = sum(sum(v.values()) for v in ref.values()) + sum(ref_out.values())
     assert close(rows[-1][2], total, 1e-5) and res["check_ok"]
     assert "outside every boundary polygon" in txt
+    # the next report keeps the same rows, and a unit without crop is neither "gone" nor "new"
+    rp2 = report(tmp_path / "r2.gpkg", crops, harvest_classes(crops, step_rule(900)))
+    res2, txt2, out2 = run(tmp_path, bp, ["region", "block"], rp2, "2026-01-20", "s2.xlsx", out)
+    _, rows2, _ = stats_table(out2)
+    assert [r[:2] for r in rows2] == [r[:2] for r in rows] and res2["no_crop"] == 2
+    assert "no crop in this report" not in txt2 and "new in this report" not in txt2 and res2["check_ok"]
+    assert hidden(out2)[0]["empty_units"] == "keep"
+    # the other choice: units without crop are left out; the choice of the first report is kept by the next one
+    res3, txt3, out3 = run(tmp_path, bp, ["region", "block"], rp, "2026-01-10", "d.xlsx", empty_units="drop")
+    names3 = [r[0] for r in stats_table(out3)[1]]
+    assert "East" not in names3 and "Far" not in names3 and res3["left_out"] == 2 and res3["no_crop"] == 0
+    assert "Left out: units without crop" in txt3 and res3["check_ok"]
+    res4, _, out4 = run(tmp_path, bp, ["region", "block"], rp2, "2026-01-20", "d2.xlsx", out3)
+    assert [r[0] for r in stats_table(out4)[1]] == names3 and hidden(out4)[0]["empty_units"] == "drop"
+    # a previous workbook of the older version (no choice stored) keeps its rows; question mode asks
+    asked = []
+    res5, _, out5 = run(tmp_path, bp, ["region", "block"], rp, "2026-01-10", "q.xlsx",
+                        confirm_empty=lambda n, units: asked.append((n, units)) or False)
+    assert asked == [(2, rep_units(bp))] and res5["left_out"] == 2
 
 
 def test_overlapping_boundaries_counted_once(tmp_path):
@@ -569,7 +600,8 @@ def test_overlapping_boundaries_counted_once(tmp_path):
     header, rows, _ = stats_table(out)
     crop_total = sum(g.area for g in crops) / ACRE
     assert close(rows[-1][2], crop_total, 1e-6)                        # nothing counted twice
-    assert "Overlap" not in [r[0] for r in rows]                       # the earlier polygons won
+    lost = [r for r in rows if r[0] == "Overlap"]                      # the earlier polygons won: the unit that
+    assert len(lost) == 1 and lost[0][2] == 0                          # lies under them is a row with zeros
     ref, ref_out = reference(bp, ["region", "block"], rp)
     _, values = hidden(out)
     assert_matches(values, "2026-01-10", ref, ref_out)
@@ -628,6 +660,7 @@ def test_incremental_reports_give_the_same_table_as_cumulative_ones(tmp_path, mo
         else:                                            # only what was still standing in the report before
             keep = [k for k, c in enumerate(classes[i - 1]) if c == 81]
             inc.append(report(tmp_path / f"inc{i}.gpkg", [crops[k] for k in keep], [classes[i][k] for k in keep]))
+    keep1 = [k for k, c in enumerate(classes[0]) if c == 81]
     outs = {}
     for name, files in (("cum", cum), ("inc", inc)):
         prev = None
@@ -649,6 +682,15 @@ def test_incremental_reports_give_the_same_table_as_cumulative_ones(tmp_path, mo
     assert vc.keys() == vi.keys()                                        # rows harvested early stay in the table
     meta, _ = hidden(outs["inc"])
     assert [r["kind"] for r in meta["reports"]] == ["first", "incremental", "incremental"]
+    # an incremental report with a field ADDED to the crop is still read as incremental (the rows decide, not the
+    # grand total), and the change of the whole crop is said aloud
+    extra = [B(5000, 0, 5600, 600)]
+    grown = report(tmp_path / "grown.gpkg", [crops[k] for k in keep1] + extra, [classes[1][k] for k in keep1] + [81])
+    res_g, txt_g, _ = run(tmp_path, bp, ["region", "block"], grown, dates[1], "grown.xlsx", tmp_path / "inc0.xlsx")
+    assert res_g["kind"] == "incremental" and "whole crop area changed" in txt_g and "negative harvest" not in txt_g
+    h_ref = stats_table(tmp_path / "inc1.xlsx")[1][-1]
+    h_got = stats_table(tmp_path / "grown.xlsx")[1][-1]
+    assert close(h_got[3], h_ref[3], 1e-9) and close(h_got[4], h_ref[4], 1e-9)        # same harvest per period
     # the kind can be forced, and a wrong forced kind shows up as the old negative period
     _, txt, _ = run(tmp_path, bp, ["region", "block"], inc[1], dates[1], "forced.xlsx", tmp_path / "inc0.xlsx",
                     report_kind="cumulative")
@@ -658,19 +700,30 @@ def test_incremental_reports_give_the_same_table_as_cumulative_ones(tmp_path, mo
     odd = report(tmp_path / "odd.gpkg", [crops[k] for k in part], [classes[1][k] for k in part])
     with pytest.raises(pc.UserError, match="--report-kind cumulative or --report-kind incremental"):
         run(tmp_path, bp, ["region", "block"], odd, dates[1], "odd.xlsx", tmp_path / "inc0.xlsx")
-    # detection on plain numbers
-    assert hs.detect_kind(1000.0, 1000.0, 100.0, 0.0005) == ("cumulative", True)
-    assert hs.detect_kind(900.0, 1000.0, 100.0, 0.0005) == ("incremental", True)
-    assert hs.detect_kind(950.0, 1000.0, 100.0, 0.0005)[1] is False
-    assert hs.detect_kind(999.9, 1000.0, 0.2, 0.0005)[1] is False        # almost nothing harvested before: both fit
-    # question mode says what it sees and takes 'n' as the other kind
+    # detection row by row: each row with harvest before votes with its harvested area
+    pt, ph = {"a": 600.0, "b": 400.0, "c": 50.0}, {"a": 60.0, "b": 40.0, "c": 0.0}
+    assert hs.detect_kind({"a": 600.0, "b": 400.0, "c": 50.0}, pt, ph, 0.0005)[:2] == ("cumulative", True)
+    assert hs.detect_kind({"a": 540.0, "b": 360.0, "c": 50.0}, pt, ph, 0.0005)[:2] == ("incremental", True)
+    # a field added elsewhere (a new row, or more crop in a row without harvest) does not move the decision
+    assert hs.detect_kind({"a": 540.0, "b": 360.0, "c": 300.0, "new": 250.0}, pt, ph, 0.0005)[:2] == ("incremental", True)
+    assert hs.detect_kind({"a": 600.0, "b": 400.0, "c": 300.0, "new": 250.0}, pt, ph, 0.0005)[:2] == ("cumulative", True)
+    assert hs.detect_kind({"a": 570.0, "b": 380.0, "c": 50.0}, pt, ph, 0.0005)[1] is False        # fits neither
+    assert hs.detect_kind({"a": 600.0, "b": 360.0, "c": 50.0}, pt, ph, 0.0005)[1] is False        # rows disagree
+    kind, sure, f = hs.detect_kind({"a": 599.9}, {"a": 600.0}, {"a": 0.2}, 0.0005)                  # almost nothing
+    assert sure and f["fits_cumulative"] == f["fits_incremental"] == 0.0                            # harvested before
+    # question mode says what it sees; sure -> Enter confirms, 'n' takes the other kind
     facts = {"report": 900.0, "previous_total": 1000.0, "previous_harvested": 100.0, "previous_remaining": 900.0,
-             "previous_date": "2026-01-05", "unit": pc.get_unit("acres")}
+             "previous_date": "2026-01-05", "unit": pc.get_unit("acres"), "fits_cumulative": 0.0,
+             "fits_incremental": 100.0, "fits_neither": 0.0}
     typed(monkeypatch, [""])
     assert hs.ask_kind("incremental", True, facts) == "incremental"
     typed(monkeypatch, ["n"])
     assert hs.ask_kind("incremental", True, facts) == "cumulative"
     assert "covers only the cane that was REMAINING before" in capsys.readouterr().out
+    # unsure -> no default: Enter is not an answer, the user must type c or i
+    left = typed(monkeypatch, ["", "x", "i"])
+    assert hs.ask_kind("cumulative", False, facts) == "incremental" and next(iter(left), None) is None
+    assert "cannot be sure" in capsys.readouterr().out
 
 
 def test_total_change_and_new_rows_warned(tmp_path):

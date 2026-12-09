@@ -37,6 +37,7 @@ import argparse
 import datetime as dt
 import hashlib
 import json
+import functools
 import math
 import os
 import re
@@ -902,24 +903,27 @@ def parse_class_names(text):
 class Table3:
     """The finest-level rows and every derived number, from the history (values in the unit)."""
 
-    def __init__(self, values, reports, levels, labels, unit, all_keys=()):
+    def __init__(self, values, reports, levels, labels, unit, all_keys=(), keep_empty=True):
         self.reports = sorted(reports, key=lambda r: r["date"])
         self.dates = [r["date"] for r in self.reports]
         self.levels, self.labels, self.unit = levels, labels, unit
         self.nl = len(levels)
         eps = 0.5 * 10 ** -unit.decimals
-        keys = [k for k in values if k != OUTSIDE_KEY]
-        self.left_out, self.left_out_area = [], 0.0
-        rows = []
-        for k in keys:
-            tot = max((sum(values[k].get(d, {}).values()) for d in self.dates), default=0.0)
-            if tot < eps:
-                self.left_out.append(k)
-                self.left_out_area += sum(values[k].get(self.dates[-1], {}).values())
-            else:
-                rows.append(k)
+        # every unit of the boundary layer is a row, also one without crop (zeros): the table then has as many
+        # rows as the boundary layer has units, so it can be compared with it line by line
+        rows = [k for k in values if k != OUTSIDE_KEY]
+        rows += [k for k in dict.fromkeys(all_keys) if k not in values and k != OUTSIDE_KEY]
         rows.sort(key=row_sort_key)
-        self.left_out += [k for k in dict.fromkeys(all_keys) if k not in values]   # never any crop
+        self.no_crop, self.left_out, self.left_out_area = [], [], 0.0
+        for k in rows:                                       # units that never held crop
+            tot = max((sum(values.get(k, {}).get(d, {}).values()) for d in self.dates), default=0.0)
+            if tot < eps:
+                self.no_crop.append(k)
+        if not keep_empty:                                   # the user chose to leave them out
+            self.left_out, self.no_crop = self.no_crop, []
+            gone = set(self.left_out)
+            rows = [k for k in rows if k not in gone]
+            self.left_out_area = sum(sum(values.get(k, {}).get(self.dates[-1], {}).values()) for k in self.left_out)
         self.outside = None
         if OUTSIDE_KEY in values:
             mx = max((sum(values[OUTSIDE_KEY].get(d, {}).values()) for d in self.dates), default=0.0)
@@ -985,6 +989,12 @@ class Table3:
 
     def grouped(self, n):
         """Rows summed to the first n levels: [(level cells, numbers)] in sorted order (outside last)."""
+        cache = self.__dict__.setdefault("_grouped", {})
+        if n not in cache:
+            cache[n] = self._grouped_now(n)
+        return list(cache[n])
+
+    def _grouped_now(self, n):
         groups = {}
         for k in self.keys:
             g = OUTSIDE_KEY if k == OUTSIDE_KEY else k[:n]
@@ -1032,16 +1042,19 @@ def put(ws, r, c, v, **style):
     return cell
 
 
+@functools.lru_cache(maxsize=None)
 def font(size=10, bold=False, color=C_INK, italic=False):
     return Font(name=FONT, size=size, bold=bold, color=color, italic=italic)
 
 
+@functools.lru_cache(maxsize=None)
 def fill(color):
     return PatternFill("solid", start_color=color, end_color=color)
 
 
 THIN = Side(style="thin", color=C_LINE)
 MED = Side(style="medium", color=C_HEAD)
+B_BOTTOM_THIN, B_BOTTOM_MED, B_TOP_BOTTOM_MED = Border(bottom=THIN), Border(bottom=MED), Border(top=MED, bottom=MED)
 
 
 def area_format(unit):
@@ -1061,7 +1074,7 @@ def write_table(ws, start_row, header, rows, totals, n_levels, unit, title_line,
     for c, h in enumerate(header, 1):
         put(ws, hr, c, h, font=font(10, True, "FFFFFF"), fill=fill(C_HEAD),
             alignment=Alignment(horizontal="left" if c <= n_levels else "center", vertical="center", wrap_text=True),
-            border=Border(bottom=MED))
+            border=B_BOTTOM_MED)
     ws.row_dimensions[hr].height = 45
     af = area_format(unit)
     negs = 0
@@ -1070,7 +1083,7 @@ def write_table(ws, start_row, header, rows, totals, n_levels, unit, title_line,
         r += 1
         band = fill(C_BAND) if i % 2 else None
         for c, v in enumerate(cells, 1):
-            cell = put(ws, r, c, v, font=font(10), border=Border(bottom=THIN))
+            cell = put(ws, r, c, v, font=font(10), border=B_BOTTOM_THIN)
             if band is not None:
                 cell.fill = band
             if c > n_levels:
@@ -1081,7 +1094,7 @@ def write_table(ws, start_row, header, rows, totals, n_levels, unit, title_line,
                     negs += 1
     r += 1
     for c, v in enumerate(totals, 1):
-        cell = put(ws, r, c, v, font=font(10, True), fill=fill(C_TOTAL), border=Border(top=MED, bottom=MED))
+        cell = put(ws, r, c, v, font=font(10, True), fill=fill(C_TOTAL), border=B_TOP_BOTTOM_MED)
         if c > n_levels:
             cell.number_format = PCT if c in pct_cols else af
             if c in neg_cols and isinstance(v, float) and round(v, unit.decimals) < 0:
@@ -1476,7 +1489,8 @@ def dashboard_results(tab, titles, unit, area_crs, report_info, previous_name):
         return (name, sum(n["harvested"] for n in nums), sum(n["remaining"] for n in nums),
                 sum(n["total"] for n in nums))
     g1 = tab.grouped(1)
-    inside = sorted((x for x in g1 if x[0] != OUTSIDE_KEY), key=lambda x: -x[1]["remaining"])
+    inside = sorted((x for x in g1 if x[0] != OUTSIDE_KEY and x[1]["total"] > 0),       # units with crop only
+                    key=lambda x: (-x[1]["remaining"], -x[1]["total"]))
     by1 = [row(str(shown(g[0])), [n]) for g, n in inside[:20]]
     if len(inside) > 20:
         by1.append(row(f"Others ({len(inside) - 20})", [n for _, n in inside[20:]]))
@@ -2046,33 +2060,57 @@ KIND_TOL = 0.0005            # a report "equals" a previous area when it is with
 KINDS = ("cumulative", "incremental")
 
 
-def detect_kind(file_total, prev_total, prev_harvested, eps):
-    """Is the new report cumulative or incremental? Returns (kind, sure).
+def detect_kind(now_tot, prev_tot, prev_harv, eps):
+    """Is the new report cumulative or incremental? Returns (kind, sure, facts).
 
     cumulative   it covers the WHOLE crop again; its class 82 is everything harvested so far
     incremental  it covers only the cane that was still remaining in the report before; its class 82 is only
                  what was harvested since then (this is what the post-processing gives when the previous
                  remaining-cane layer is used as L1)
-    The area tells them apart: the whole crop, or the whole crop minus what was harvested before. `sure` is False
-    when the area fits both (almost nothing was harvested before) or fits neither."""
-    tol = max(KIND_TOL * prev_total, eps)
-    fits_all = abs(file_total - prev_total) <= tol
-    fits_rem = abs(file_total - (prev_total - prev_harvested)) <= tol
-    if fits_all and not fits_rem:
-        return "cumulative", True
-    if fits_rem and not fits_all:
-        return "incremental", True
-    nearer = "cumulative" if abs(file_total - prev_total) <= abs(file_total - (prev_total - prev_harvested)) else "incremental"
-    return nearer, False
+    now_tot, prev_tot, prev_harv = {row: area}: the area of the new report, and the crop and the harvested area of
+    the report before, per row of the table. The decision is taken ROW BY ROW, so that fields added to or removed
+    from the crop elsewhere do not move it: a row where something was harvested before now holds either its whole
+    crop again (cumulative) or only what was remaining (incremental). Each such row votes with its harvested area.
+    `sure` is True when the rows agree: no row votes for the other kind and at least half of that area fits (the
+    rest are rows whose crop was edited), or at least 90 % fits when some rows vote for the other kind; also when
+    nothing was harvested before (then both kinds give the same numbers). facts = the harvested area that fits each kind / neither."""
+    cum = inc = neither = 0.0
+    for k, pt in prev_tot.items():
+        ph = prev_harv.get(k, 0.0)
+        tol = max(KIND_TOL * pt, TOTAL_TOL_ABS, eps)
+        if ph <= tol:
+            continue                                     # this row cannot tell the kinds apart
+        now = now_tot.get(k, 0.0)
+        fits_cum, fits_inc = abs(now - pt) <= tol, abs(now - (pt - ph)) <= tol
+        if fits_cum and not fits_inc:
+            cum += ph
+        elif fits_inc and not fits_cum:
+            inc += ph
+        else:
+            neither += ph
+    facts = {"fits_cumulative": cum, "fits_incremental": inc, "fits_neither": neither}
+    told = cum + inc + neither
+    if told <= 0:                                        # nothing harvested before: no difference between the kinds
+        return "cumulative", True, facts
+    if cum == inc:                                       # no row fits (or a tie): the nearer grand total, unsure
+        T, H, N = sum(prev_tot.values()), sum(prev_harv.values()), sum(now_tot.values())
+        return ("cumulative" if abs(N - T) <= abs(N - (T - H)) else "incremental"), False, facts
+    kind = "incremental" if inc > cum else "cumulative"
+    if min(cum, inc) == 0:        # no row speaks for the other kind: sure when half of the harvested area agrees
+        return kind, max(cum, inc) >= 0.5 * told, facts          # (the rest are rows whose crop was edited)
+    return kind, max(cum, inc) >= 0.9 * told, facts
 
 
 def run(boundary, levels, report, date, out, previous=None, utm=None, unit=None, class_field=None,
         allow_non_utm=False, pivot=True, boundary_layer=None, report_layer=None, workers=None,
-        class_names=None, code_map=None, report_kind="auto", confirm_kind=None):
+        class_names=None, code_map=None, report_kind="auto", confirm_kind=None, empty_units=None,
+        confirm_empty=None):
     """levels = [{'field': name, 'title': title}] from the largest unit inwards; date = 'YYYY-MM-DD';
     class_names = {code: name} for the codes other than 81 / 82 (a name replaces the code in the headers);
     report_kind = 'auto', 'cumulative' or 'incremental' (see detect_kind); confirm_kind(kind, sure, facts) -> kind
     lets question mode ask the user."""
+    if empty_units not in (None, "keep", "drop"):
+        raise UserError("empty units must be keep or drop")
     if report_kind not in ("auto",) + KINDS:
         raise UserError("report kind must be auto, cumulative or incremental")
     pc.start_clock()
@@ -2168,7 +2206,8 @@ def run(boundary, levels, report, date, out, previous=None, utm=None, unit=None,
     save_last_run(info)
     try:
         res = _run(boundary, levels, report, date, out, previous, area_crs, unit, class_field, pivot, workers,
-                   prev_meta, prev_values, labels, notes, warns, assume, t0, code_map, report_kind, confirm_kind)
+                   prev_meta, prev_values, labels, notes, warns, assume, t0, code_map, report_kind, confirm_kind,
+                   empty_units, confirm_empty)
     except KeyboardInterrupt:
         save_last_run(dict(info, status="interrupted"))
         raise
@@ -2181,7 +2220,7 @@ def run(boundary, levels, report, date, out, previous=None, utm=None, unit=None,
 
 def _run(boundary, levels, report, date, out, previous, area_crs, unit, class_field, pivot, workers,
          prev_meta, prev_values, labels, notes, warns, assume, t0, code_map=None, report_kind="auto",
-         confirm_kind=None):
+         confirm_kind=None, empty_units=None, confirm_empty=None):
     fields = [lv["field"] for lv in levels]
     code_map = dict(code_map or {})
     if code_map:
@@ -2238,20 +2277,28 @@ def _run(boundary, levels, report, date, out, previous, area_crs, unit, class_fi
         prev_h = sum(v.get(pd_, {}).get(HARVEST, 0.0) for v in prev_values.values())
         prev_T = sum(prev_tot.values())
         prev_R = prev_T - prev_h
-        kind, sure = detect_kind(file_total, prev_T, prev_h, eps)
+        prev_harv = {k: v.get(pd_, {}).get(HARVEST, 0.0) for k, v in prev_values.items()}
+        now_rows = {k: sum(v.values()) for k, v in rep["values"].items()}
+        if sum(rep["outside"].values()):
+            now_rows[OUTSIDE_KEY] = sum(rep["outside"].values())
+        kind, sure, kfacts = detect_kind(now_rows, prev_tot, prev_harv, eps)
         facts = {"report": file_total, "previous_total": prev_T, "previous_harvested": prev_h,
-                 "previous_remaining": prev_R, "previous_date": pd_, "unit": unit}
+                 "previous_remaining": prev_R, "previous_date": pd_, "unit": unit, **kfacts}
         if report_kind in KINDS:
             kind = report_kind
         elif confirm_kind is not None:
             kind = confirm_kind(kind, sure, facts)
-        elif not sure and prev_h > eps and kind == "incremental":
+        elif not sure:
+            a_ = lambda v: pc.area_text(v, unit)          # noqa: E731
             raise UserError(
-                f"cannot tell whether this report is cumulative or incremental: its area is "
-                f"{pc.area_text(file_total, unit)} {unit.text}; the whole crop on {dmy(pd_)} was "
-                f"{pc.area_text(prev_T, unit)} and the cane still remaining was {pc.area_text(prev_R, unit)}. "
-                f"A cumulative report covers the whole crop, an incremental one only the remaining cane. "
-                f"Say which it is with --report-kind cumulative or --report-kind incremental.")
+                f"cannot tell whether this report is cumulative or incremental. Its area is {a_(file_total)} "
+                f"{unit.text}; the whole crop on {dmy(pd_)} was {a_(prev_T)} and the cane still remaining was "
+                f"{a_(prev_R)}. Of the {a_(prev_h)} {unit.text} harvested before, the rows holding "
+                f"{a_(kfacts['fits_cumulative'])} look cumulative (the whole crop of the row is in the report again), "
+                f"the rows holding {a_(kfacts['fits_incremental'])} look incremental (only the remaining cane of the "
+                f"row is in the report) and the rows holding {a_(kfacts['fits_neither'])} fit neither. Check that "
+                f"the report and the boundary are the right ones, then say which kind it is with --report-kind "
+                f"cumulative or --report-kind incremental.")
         if kind == "incremental":
             n = (f"this report is INCREMENTAL: it covers only the cane that was remaining on {dmy(pd_)} "
                  f"({pc.area_text(prev_R, unit)} {unit.text}). Its class 82 is the harvest since then; the "
@@ -2305,6 +2352,14 @@ def _run(boundary, levels, report, date, out, previous, area_crs, unit, class_fi
                 carried += before
     for k, v in now.items():
         values.setdefault(k, {})[date] = v
+    if prev_meta:
+        whole = file_total + carried
+        if abs(whole - prev_T) > max(KIND_TOL * prev_T, eps):
+            warn(warns, f"the whole crop area changed from {pc.area_text(prev_T, unit)} on {dmy(pd_)} to "
+                        f"{pc.area_text(whole, unit)} {unit.text} "
+                        f"({'+' if whole >= prev_T else ''}{pc.area_text(whole - prev_T, unit)}), with this report "
+                        f"read as {kind.upper()}. If crop was really added or removed this is right; if not, the "
+                        f"report may be of the other kind (--report-kind) and the harvested areas would be wrong.")
     codes = list(rep["codes"])
     if carried and HARVEST not in codes:
         codes = sorted(codes + [HARVEST], key=natural_key)
@@ -2312,8 +2367,20 @@ def _run(boundary, levels, report, date, out, previous, area_crs, unit, class_fi
                     "total": file_total, "kind": kind if prev_meta else "first"})
     reports.sort(key=lambda r: r["date"])
     tab = Table3(values, reports, levels, labels, unit, rep["all_keys"])
+    # units of the boundary layer without any crop: rows with zeros (default) or left out. The choice of the first
+    # report is kept in the workbook, so every report of a season has the same rows.
+    if empty_units is None:
+        empty_units = (prev_meta or {}).get("empty_units")
+    if empty_units is None:
+        # a previous workbook of an older version of this tool left such units out: stay with that
+        empty_units = "drop" if prev_meta else "keep"
+        if tab.no_crop and confirm_empty is not None:
+            n_units = len(tab.keys) - (1 if tab.outside else 0)
+            empty_units = "keep" if confirm_empty(len(tab.no_crop), n_units) else "drop"
+    if empty_units == "drop":
+        tab = Table3(values, reports, levels, labels, unit, rep["all_keys"], keep_empty=False)
     tab.levels_titles = [lv["title"] for lv in levels]
-    outside_now = sum(rep["outside"].values())
+    outside_now = sum(values.get(OUTSIDE_KEY, {}).get(date, {}).values())    # with what was carried over
     if tab.outside:
         n = (f"{pc.area_text(outside_now, unit)} {unit.text} of crop lie outside every boundary polygon in this "
              f"report; they are in the row '{OUTSIDE}'.")
@@ -2338,7 +2405,7 @@ def _run(boundary, levels, report, date, out, previous, area_crs, unit, class_fi
     meta = {"tool": TOOL, "format_version": FORMAT_VERSION, "unit": unit.key, "crs": crs_text(area_crs),
             "levels": levels, "boundary": file_sig(boundary), "reports": reports,
             "labels": [{"code": c, "date": d, "text": t} for (c, d), t in sorted(labels.items())],
-            "code_map": code_map, "written": time.strftime("%Y-%m-%d %H:%M:%S")}
+            "code_map": code_map, "empty_units": empty_units, "written": time.strftime("%Y-%m-%d %H:%M:%S")}
     wb, facts = build_workbook(tab, levels, unit, area_crs, meta,
                                {"report": report.name, "boundary": boundary.name},
                                previous.name if previous else None, pivot)
@@ -2354,7 +2421,7 @@ def _run(boundary, levels, report, date, out, previous, area_crs, unit, class_fi
     diff = table_total - expected
     ok = abs(diff) <= max(CHECK_TOL_REL * abs(expected), 10 ** -unit.decimals)
     res = {"written": str(written), "out": str(out), "totals": tot, "file_total": file_total, "table_total": table_total,
-           "check_ok": ok, "kind": kind, "carried": carried, "rows": len(tab.keys), "left_out": len(tab.left_out), "left_out_area": tab.left_out_area,
+           "check_ok": ok, "kind": kind, "carried": carried, "prev_total": prev_T if prev_meta else None, "rows": len(tab.keys), "left_out": len(tab.left_out), "no_crop": len(tab.no_crop), "left_out_area": tab.left_out_area,
            "outside": outside_now, "warnings": warns, "notes": notes, "dates": tab.dates, "facts": facts,
            "values": values, "codes": rep["codes"], "unit": unit.key}
     print_result(tab, res, unit, area_crs, written, previous, levels, time.time() - t0, rep)
@@ -2398,6 +2465,11 @@ def print_result(tab, res, unit, area_crs, written, previous, levels, seconds, r
                   ("  = whole crop", a(expected))]
     check += [("  Table total (all rows)", a(res["table_total"])),
              ("  Difference", a(diff), f"({abs(pct):.4f} %)  {'OK' if res['check_ok'] else 'CHECK'}")]
+    if res.get("prev_total") is not None:
+        ch = expected - res["prev_total"]
+        big = abs(ch) > max(KIND_TOL * res["prev_total"], 10 ** -unit.decimals)
+        check.append(("  Whole crop in the report before", a(res["prev_total"]),
+                      f"(change {'+' if ch >= 0 else ''}{a(ch)})  {'CHECK' if big else 'OK'}"))
     if len(tab.dates) > 1:
         check.extend(pc.wrap_rows(
             "Report kind: incremental (covers only the cane remaining in the report before)." if res.get("kind") == "incremental"
@@ -2409,12 +2481,13 @@ def print_result(tab, res, unit, area_crs, written, previous, levels, seconds, r
         check.extend(pc.wrap_rows(f"WARNING: the table total differs from the report total by {pct:.4f} % "
                                   f"(more than 0.01 %)."))
     rows = [("  Rows written (combinations of the levels)", f"{len(tab.keys) - (1 if tab.outside else 0):,}"),
-            ("  Left out: combinations without crop", f"{len(tab.left_out):,}")]
+            (("  Left out: units without crop", f"{len(tab.left_out):,}") if tab.left_out else
+             ("  of which without crop in any report (zeros)", f"{len(tab.no_crop):,}"))]
     if tab.left_out_area > 0:
         small = 10 ** -unit.decimals
         amount = a(tab.left_out_area) if round(tab.left_out_area, unit.decimals) > 0 else f"less than {small:g}"
-        rows.extend(pc.wrap_rows(f"The left-out combinations hold {amount} {unit.text} of crop in this report "
-                                 f"(each rounds to zero)."))
+        rows.extend(pc.wrap_rows(f"Crop not in a row (left-out units and crop outside the boundary too small "
+                                 f"for a row): {amount} {unit.text}."))
     rows.append(("  Boundary features / distinct combinations", f"{rep['n_features']:,} / {rep['n_keys']:,}"))
     rows.append(("  Crop polygons in the report", f"{rep['n_crop']:,}"))
     w = res["warnings"]
@@ -2779,11 +2852,32 @@ def ask_kind(kind, sure, facts):
     else:
         print("   So it covers the WHOLE crop again: its class 82 is everything harvested so far.")
         q = "   Is that right (the report was made on the whole crop area)?"
-    if not sure:
-        print("   NOTE: the area does not match exactly, so please check before you answer.")
-    if pc.ask_yes_no(q, True):
-        return kind
-    return "cumulative" if kind == "incremental" else "incremental"
+    if sure:
+        if pc.ask_yes_no(q, True):
+            return kind
+        return "cumulative" if kind == "incremental" else "incremental"
+    print("   NOTE: the areas do NOT match clearly, so the tool cannot be sure. Of the area harvested before:")
+    print(f"     {a(facts.get('fits_cumulative', 0.0))} {u.text} is in rows that look cumulative (whole crop of the row again),")
+    print(f"     {a(facts.get('fits_incremental', 0.0))} {u.text} is in rows that look incremental (only the remaining cane),")
+    print(f"     {a(facts.get('fits_neither', 0.0))} {u.text} is in rows that fit neither.")
+    print("   Check that the report and the boundary are the right ones, then say how the report was made.")
+    while True:
+        ans = pc._input("   Type c = cumulative (whole crop area) or i = incremental (previous remaining cane): ")
+        ans = ans.strip().lower()
+        if ans in ("c", "cumulative"):
+            return "cumulative"
+        if ans in ("i", "incremental"):
+            return "incremental"
+        print("   Please type c or i.")
+
+
+def ask_empty(n_empty, n_units):
+    """Question mode, first report: keep the units without crop as rows with zeros?"""
+    print(f"\n   {n_empty:,} of the {n_units:,} units of the boundary layer have no crop in this report.")
+    print("   Yes = they are written as rows with zeros, so the table has as many rows as the boundary layer")
+    print("         (for example every field of a field survey).")
+    print("   No  = they are left out; the table shows only the units with crop.")
+    return pc.ask_yes_no("   Keep the units without crop as rows with zeros?", True)
 
 
 def next_report(last):
@@ -2929,6 +3023,10 @@ def main(argv=None):
     ap.add_argument("--report-kind", default="auto", choices=("auto",) + KINDS,
                     help="cumulative = the report covers the whole crop again; incremental = it covers only the cane "
                          "that was remaining in the report before (default: auto, told from the area)")
+    ap.add_argument("--empty-units", default=None, choices=("keep", "drop"),
+                    help="units of the boundary layer without any crop: keep = rows with zeros, so the table has as "
+                         "many rows as the boundary layer has units; drop = leave them out (default: keep; a later "
+                         "report follows the previous workbook)")
     ap.add_argument("--harvested-code", default=None, help="the class that means harvested when it is not 82 "
                     "(first report of a season; later reports take it from the previous workbook)")
     ap.add_argument("--remaining-code", default=None, help="the class that means remaining cane when it is not 81")
@@ -2962,7 +3060,7 @@ def main(argv=None):
                 ans = pc.ask_all(interactive, defaults)
             if ans:
                 run(**ans, pivot=not a.no_pivot, workers=a.workers, report_kind=a.report_kind,
-                    confirm_kind=ask_kind)
+                    confirm_kind=ask_kind, empty_units=a.empty_units, confirm_empty=ask_empty)
         except KeyboardInterrupt:
             print("\nStopped.")
         except SystemExit as e:
@@ -3019,7 +3117,7 @@ def main(argv=None):
                   Path(pc.clean_path(a.previous)) if a.previous else None, utm, unit, a.class_field,
                   a.allow_non_utm, not a.no_pivot, a.boundary_layer, a.report_layer, a.workers,
                   parse_class_names(a.class_names), make_code_map(a.harvested_code, a.remaining_code),
-                  a.report_kind)
+                  a.report_kind, None, a.empty_units)
         if res and not res["check_ok"]:
             sys.exit(3)
     except UserError as e:

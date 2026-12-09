@@ -265,7 +265,7 @@ Messages:
 | `ERROR: ... this workbook was not written by this tool or its hidden data sheet was removed` | wrong file, or its hidden sheet is gone | give the workbook Tool 3 wrote |
 | `ERROR: the output ... is open in another program` | the workbook is open in Excel | close it, or use another name |
 
-Result block: `Area check` must say `OK` (the table holds the whole report). `Rows written` = units in the table; `Left out` = combinations without crop (slivers).
+Result block: `Area check` must say `OK` (the table holds the whole report). `Rows written` = units in the table. When some units of the boundary layer have no crop in the report, the first run asks `Keep the units without crop as rows with zeros?`. Enter (yes) = every unit is a row, so the count equals the boundary layer (use this for a field survey, where the rows must match the survey). `n` = only units with crop. Units without crop are not harvested fields: no crop was mapped there. Later reports follow the choice of the first one.
 
 Flag mode:
 ```

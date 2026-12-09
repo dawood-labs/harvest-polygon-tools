@@ -292,12 +292,16 @@ The last row is `Totals` (the percentages are computed from the totals).
   - incremental: it covers only the cane that was remaining in the report before (this is what the
     post-processing tool gives when the previous remaining-cane layer is used as L1), and its class 82 is only the
     harvest since then. The tool adds it to what was harvested before and keeps the total crop area of the season.
-  The tool tells the two apart by the area of the report (the whole crop, or the whole crop minus what was harvested
-  before) and says which one it took. Question mode shows the numbers and asks to confirm. With flags, give
-  `--report-kind cumulative` or `--report-kind incremental` when the area fits neither.
+  The tool tells the two apart row by row: a row where something was harvested before holds either its whole crop
+  again or only what was remaining. It says which kind it took, and question mode shows the numbers and asks to
+  confirm. When the rows do not agree it stops (flags: give `--report-kind cumulative` or `--report-kind
+  incremental`; question mode: type `c` or `i`). A change of the whole crop area between two reports gives a WARNING.
   A change of a row's area of more than 0.01 % (and more than 0.01 of the unit) gives a WARNING with the rows.
 - A harvested area that goes down gives a negative period value: it is written as it is, highlighted, with a WARNING.
-- Combinations without crop (zero-area slivers of a GIS intersection) are left out; the result says how many.
+- Units of the boundary layer without any crop in the reports: by default each is a row with zeros (empty
+  percentage), so the table has as many rows as the boundary layer has units (plus the outside row). Question mode
+  asks on the first report; `--empty-units drop` leaves them out. The choice is stored in the workbook and the
+  later reports follow it. The result says how many such units there are.
 - Crop outside every boundary polygon is kept in a row `(outside the boundary)` (when more than 0.001 of the unit).
   The table total must equal the report total: the result shows `OK` or `CHECK`.
 - Boundary polygons that overlap: the first polygon in the file keeps the overlap, so crop is counted once (NOTE).
