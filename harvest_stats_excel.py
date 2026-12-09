@@ -996,6 +996,9 @@ def plan_boundary(paths, report=None, class_field=None, levels=None, layer=None,
     return plan
 
 
+_JOIN_MEMO = {}          # the last join of boundary levels: {'key', 'values', 'facts'}
+
+
 def join_levels(plan, area_crs, workers=1):
     """Give every unit of the smallest level the name of the unit of each bigger level that holds the largest
     share of its area (areas in area_crs). Fills plan['values'] (one list per level, rows of the smallest layer)
@@ -1004,6 +1007,16 @@ def join_levels(plan, area_crs, workers=1):
     if plan.get("joined_crs") == k:
         return plan
     lv = plan["levels"]
+    # question mode joins once for the summary; the run that follows builds the plan again from the same files:
+    # the result of the last join is kept, so the same files, fields and projection are not joined twice
+    memo_key = (k, json.dumps([[file_sig(x["path"]), str(Path(x["path"]).resolve()), x.get("layer"), x["field"],
+                                None if x.get("rows") is None else
+                                hashlib.sha1(np.ascontiguousarray(np.asarray(x["rows"])).tobytes()).hexdigest()]
+                               for x in lv], sort_keys=True, default=str))
+    if _JOIN_MEMO.get("key") == memo_key:
+        plan.update(values=[list(v) for v in _JOIN_MEMO["values"]], facts=[dict(f) for f in _JOIN_MEMO["facts"]],
+                    joined_crs=k)
+        return plan
     last = len(lv) - 1
     small = _geoms(plan, last, area_crs, workers)
     s_box = shapely.box(*shapely.total_bounds(small["parts"])) if len(small["parts"]) else None
@@ -1036,6 +1049,7 @@ def join_levels(plan, area_crs, workers=1):
         values.append(val)
     values.append([norm_value(v) for v in _rows(lv[last], lv[last]["cols"][lv[last]["field"]])])
     plan.update(values=values, facts=facts, joined_crs=k)
+    _JOIN_MEMO.update(key=memo_key, values=[list(v) for v in values], facts=[dict(f) for f in facts])
     return plan
 
 
