@@ -1302,21 +1302,33 @@ def test_two_layers_of_one_file_are_refused(tmp_path):
 
 
 
-def test_stacked_boundary_layers_are_refused(tmp_path):
+def test_stacked_boundary_layers_work_or_are_refused(tmp_path):
     """Separate layers (one per level) stacked into one file: every polygon has one level value, the rest empty.
-    The tool says so instead of writing a table full of '(no value)'."""
+    Such a file is split into its layers and joined; a file that cannot be split is still refused."""
     import geopandas as gpd
+    geoms = [B(0, 0, 2000, 1000), B(0, 1000, 2000, 2000), B(0, 0, 1000, 1000), B(1000, 0, 2000, 1000),
+             B(0, 1000, 1000, 2000), B(1000, 1000, 2000, 2000)]
     stacked = gpd.GeoDataFrame({"region": ["North", "South", None, None, None, None],
-                                "block": [None, None, "A", "B", "C", "D"]},
-                               geometry=[B(0, 0, 2000, 1000), B(0, 1000, 2000, 2000), B(0, 0, 1000, 1000),
-                                         B(1000, 0, 2000, 1000), B(0, 1000, 1000, 2000), B(1000, 1000, 2000, 2000)],
-                               crs="EPSG:32631")
+                                "block": [None, None, "A", "B", "C", "D"]}, geometry=geoms, crs="EPSG:32631")
     bp = tmp_path / "stacked.gpkg"
     stacked.to_file(bp, driver="GPKG")
     crops = crop_squares()
     rp = report(tmp_path / "r.gpkg", crops, harvest_classes(crops, step_rule(700)))
+    proper = gpd.GeoDataFrame({"region": ["North", "North", "South", "South"], "block": ["A", "B", "C", "D"]},
+                              geometry=geoms[2:], crs="EPSG:32631")
+    jp = tmp_path / "proper.gpkg"
+    proper.to_file(jp, driver="GPKG")
+    _, _, ref = run(tmp_path, jp, ["region", "block"], rp, "2026-01-10", "ref.xlsx")
+    res, txt, out = run(tmp_path, bp, ["region", "block"], rp, "2026-01-10", "s.xlsx")
+    assert stats_table(out)[:2] == stats_table(ref)[:2] and hidden(out)[1] == hidden(ref)[1]
+    assert "stacked one under the other" in " ".join(txt.split())
+    # a polygon with no value in any level field: the file cannot be split, so it is refused as before
+    broken = stacked.copy()
+    broken.loc[5, "block"] = None
+    bb = tmp_path / "broken.gpkg"
+    broken.to_file(bb, driver="GPKG")
     with pytest.raises(pc.UserError, match="does not hold the levels together"):
-        run(tmp_path, bp, ["region", "block"], rp, "2026-01-10", "s.xlsx")
+        run(tmp_path, bb, ["region", "block"], rp, "2026-01-10", "b.xlsx")
     # one level of such a file is still usable on its own, and a few missing values only give a NOTE
     part = stacked.iloc[2:].copy()
     part["region"] = ["North", "North", "South", None]

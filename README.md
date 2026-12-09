@@ -249,13 +249,56 @@ Start? [Y = start, e = edit the answers, c = cancel]:
 - The date comes from the file name (YYYY-MM-DD) when it has one.
 - With a previous workbook, the level fields, the unit and the projection must be the same as in it.
 
+**One file per level.** Often each level is its own file (for example a region file with 1 polygon, a province
+file with 7, a district file with 57, a subdistrict file with 326; each with one name field). Give them all at
+question 1 (separated by `;`, or drag them into the window), or give the folder that holds them. There is no need
+to join them in a GIS first. The tool works out the rest and shows one summary:
+
+```
+1) Boundary layer (.shp / .gpkg / .geojson; several files, one per level, or a folder also work): D:\data\levels
+   Levels found: Region (1 polygon) > Province (7) > District (57) > Subdistrict (326)
+   Files used: region.shp (field Region); province.shp (field Province); district.shp (field District); ...
+   Skipped: report_2026-01-12.shp (the harvest report); roads.shp (no polygons)
+   Every unit lies inside one bigger unit.
+   Is this right? [Y = yes, e = change]:
+```
+
+- Order: the file with the fewest polygons is the largest level, the one with the most polygons the smallest.
+  When two files have as many polygons, the one that contains the other comes first.
+- Name field: taken without asking when it is clear (the only field; or the field named like a word of the file
+  name, e.g. field `Province` in `..._Province_....shp`; or the only text field whose values all differ). Otherwise
+  the tool asks once for that file (flag mode: give `--levels`).
+- Column titles: the field names. When every file uses the same field name (e.g. `name`), the part of the file
+  names that differs is used (`area_Region.shp`, `area_District.shp` -> `Region`, `District`).
+- Join: the smallest units keep their polygons exactly. Each one gets the name of the bigger unit that holds most
+  of its area. A NOTE counts units split between two bigger units (less than 99.9 % in one) and units with no
+  bigger unit (shown as `(no value)`). Files that do not cover the same place, or where more than 10 % of the small
+  units lie outside a bigger level, are refused.
+- A folder: only its vector files are read (not sub-folders). Skipped, with the reason: the report, a layer whose
+  class field holds 81 / 82, layers without polygons, files that are not vector layers, and the joined file of an
+  earlier run.
+- One file with the levels stacked under each other (each polygon has a value in only one level field) is split
+  into its levels and joined the same way (NOTE).
+- `e` at the summary lets you change the order (or leave a file out), the field of a file and the titles.
+- The joined layer is saved next to the workbook as `<output name>_boundary_levels.gpkg` (one field per level, the
+  polygons of the smallest level, their own coordinate system). The next report uses it without questions.
+
 Flag mode:
 
 ```
 python harvest_stats_excel.py --boundary units.shp --levels name_2,name --level-titles "Area,Unit" --report report_2026-01-12.shp --previous report_2025-12-23_stats.xlsx --out report_2026-01-12_stats.xlsx
 ```
 
-Other flags: `--date`, `--class-field`, `--class-names 282=Cloud`, `--unit`, `--utm`, `--no-pivot`, `--boundary-layer`, `--report-layer`.
+One file per level, or a folder (`--levels` is optional here: left out = found automatically; given = one field
+per file, matched to the files by name, else in the order of the files, and that order is the level order):
+
+```
+python harvest_stats_excel.py --boundary region.shp province.shp district.shp subdistrict.shp --report report_2026-01-12.shp --unit rai
+python harvest_stats_excel.py --boundary D:\data\levels --report report_2026-01-12.shp --level-titles "Region,Province,District,Subdistrict"
+```
+
+Other flags: `--date`, `--class-field`, `--class-names 282=Cloud`, `--unit`, `--utm`, `--no-pivot`, `--boundary-layer`
+(one boundary file only), `--report-layer`.
 
 Memory: before reading the report the tool looks at the free memory of the machine (minus the same buffer as the
 other tools: 20 % of it, between 0.5 and 1 GB). A report that fits is read at once; a larger one is read in parts and

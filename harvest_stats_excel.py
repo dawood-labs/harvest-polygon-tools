@@ -7,6 +7,10 @@ Inputs
   BOUNDARY : polygons with one or more attribute fields that name the units (for example a larger unit
              and a smaller unit inside it). The user chooses 1 or more fields as LEVELS, from the largest
              unit inwards; every distinct combination of the chosen values is one row of the table.
+             It may also be ONE FILE PER LEVEL (several files, or the folder that holds them), or one file with
+             the levels stacked under each other: the tool orders the levels (fewest polygons = largest unit),
+             finds the name field of each file, gives every smallest unit the name of the bigger unit holding
+             most of its area, and saves that joined layer as <output name>_boundary_levels.gpkg.
   REPORT   : one harvest report (polygons with a class field, `predicted` by default): 81 = remaining
              cane, 82 = harvested, any other code is kept as its own column and counted as remaining.
              A report after the first one may be CUMULATIVE (it covers the whole crop again; its 82 is
@@ -29,6 +33,7 @@ Steps
 
 Run without arguments (or with --ask) for questions; every answer is also a flag:
     python harvest_stats_excel.py --boundary units.shp --levels FIELD1,FIELD2 --report report.shp
+    python harvest_stats_excel.py --boundary region.shp district.shp (or a folder) --report report.shp
         [--level-titles "Title 1,Title 2"] [--date 2026-01-12] [--previous last_stats.xlsx]
         [--class-field predicted] [--unit acres|hectares|rai|m2|km2] [--utm 47N | EPSG:32647]
         [--allow-non-utm] [--out stats.xlsx] [--no-pivot] [--boundary-layer NAME] [--report-layer NAME]
@@ -64,6 +69,8 @@ except ImportError:
              "(or: conda install -c conda-forge openpyxl)")
 
 import numpy as np  # noqa: E402
+import pyogrio  # noqa: E402
+import pyogrio.raw  # noqa: E402
 import pyproj  # noqa: E402
 import shapely  # noqa: E402
 from shapely import STRtree  # noqa: E402
@@ -406,6 +413,726 @@ def boundary_units(path, fields, area_crs, workers=1, notes=None, assume_crs=Non
             sel[sel] = shapely.area(p3[sel]) > 0
             parts, prow = p3[sel], prow[ok][i2][i3][sel]
     return parts, unit_of_row[prow], unit_keys, overlap, n
+
+
+# ---------------------------------------------------------------- boundary from several layers (one per level)
+# Analysts often have one file per level (for example 1 region, 7 provinces, 57 districts, 326 subdistricts, each
+# file with one name field). The tool joins them itself: the file with the most polygons gives the units (its
+# geometry is kept exactly) and every unit takes the name of the bigger unit of each other level that holds the
+# largest share of its area. After the join the boundary is one layer with all level fields, as if the user had
+# given it like that.
+JOINED_SUFFIX = "_boundary_levels"        # <output name>_boundary_levels.gpkg: the joined boundary
+JOINED_LAYER = "boundary_levels"
+SPLIT_SHARE = 0.999                       # a unit with less of its area in its bigger unit is "split"
+MAX_OUTSIDE = 0.10                        # more of the units' area outside every bigger unit: the files do not belong
+                                          # together
+
+
+def split_paths(text):
+    """One answer or flag value -> list of path texts. Accepts one path, several paths separated by comma or
+    semicolon (quoted or not), and quoted paths separated by spaces (what Windows drag-and-drop gives)."""
+    s = str(text).strip()
+    if not s:
+        return []
+    whole = pc.clean_path(s)
+    if os.path.exists(whole):
+        return [whole]
+
+    def pieces(t, seps):
+        out, cur, quote = [], "", None
+        for ch in t:
+            if quote:
+                cur += ch
+                if ch == quote:
+                    quote = None
+            elif ch in "\"'“”" and not cur.strip():
+                quote = "”" if ch == "“" else ch
+                cur += ch
+            elif ch in seps:
+                out.append(cur)
+                cur = ""
+            else:
+                cur += ch
+        out.append(cur)
+        return [x.strip() for x in out if x.strip()]
+    paths = []
+    for piece in pieces(s, ",;"):
+        p = pc.clean_path(piece)
+        if not os.path.exists(p):
+            words = [pc.clean_path(w) for w in pieces(piece, " \t")]
+            if len(words) > 1 and all(os.path.exists(w) for w in words):
+                paths.extend(words)
+                continue
+        paths.append(p)
+    return paths
+
+
+def as_paths(boundary):
+    """The boundary as given (a path, a text with several paths or a list) -> list of Paths."""
+    items = boundary if isinstance(boundary, (list, tuple)) else [boundary]
+    out = []
+    for b in items:
+        out.extend(Path(x) for x in (split_paths(b) if isinstance(b, str) else [b]))
+    return out
+
+
+def _filled(col):
+    """True where a column has a value (not missing, NaN or blank text); vectorised, no loop in Python."""
+    a = np.asarray(col)
+    if a.dtype.kind == "f":
+        return ~np.isnan(a)
+    if a.dtype.kind in "iub":
+        return np.ones(len(a), dtype=bool)
+    if a.dtype.kind in "US":
+        return np.char.strip(a.astype("U")) != ""
+    ok = np.array([v is not None for v in a.tolist()], dtype=bool) if len(a) else np.zeros(0, dtype=bool)
+    if ok.any():
+        txt = np.array([v if isinstance(v, str) else ("x" if not isinstance(v, float) or v == v else "")
+                        for v in a[ok].tolist()], dtype=object).astype("U")
+        ok[ok] = np.char.strip(txt) != ""
+    return ok
+
+
+def _read_layer(path, layer, geometry=True):
+    """Everything of one layer: {'wkb' (None without geometry), 'fields', 'cols', 'crs', 'n'}."""
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            try:
+                meta, _, wkb, data = pyogrio.raw.read(str(path), layer=layer, read_geometry=geometry)
+            except Exception:
+                # a date field with a date that does not exist (e.g. year 0) stops the read of the whole table:
+                # read the layer again without its date fields (a date is never the name of a unit)
+                info = pyogrio.read_info(str(path), layer=layer)
+                keep = [str(f) for f, t in zip(info.get("fields", []), info.get("dtypes", []))
+                        if not str(t).startswith("datetime")]
+                if len(keep) == len(info.get("fields", [])):
+                    raise
+                meta, _, wkb, data = pyogrio.raw.read(str(path), layer=layer, read_geometry=geometry, columns=keep)
+            n = len(wkb) if geometry else (len(data[0]) if len(data) else
+                                           int(pyogrio.read_info(str(path), layer=layer).get("features") or 0))
+    except Exception as e:
+        raise UserError(f"cannot read the boundary file {Path(path).name} ({str(e).splitlines()[0][:200]}). "
+                        f"{pc.FORMAT_HINT}")
+    fields = [str(x) for x in meta.get("fields", [])]
+    crs = meta.get("crs") or ("EPSG:4326" if pc.is_geojson(path) else None)
+    return {"wkb": wkb, "fields": fields, "cols": dict(zip(fields, data)),
+            "crs": crs, "n": n}
+
+
+def _looks_like_report(path, layer, class_field=None):
+    """True when the layer has the class field of the report ('predicted' or the chosen one) holding 81 or 82.
+    (Only that field is looked at: a code field of a boundary may well hold 81 or 82 as a unit code.)"""
+    try:
+        info = pyogrio.read_info(str(path), layer=layer)
+        want = {"predicted", (class_field or "predicted").casefold()}
+        cols = [str(f) for f in info.get("fields", []) if str(f).casefold() in want]
+        if not cols:
+            return False
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            _, _, _, data = pyogrio.raw.read(str(path), layer=layer, read_geometry=False, columns=cols)
+        return any({code_text(v) for v in np.asarray(c, dtype=object)} & {REMAIN, HARVEST} for c in data)
+    except Exception:
+        return False
+
+
+def boundary_sources(paths, report=None, class_field=None, layer=None):
+    """The files (and folders) given as the boundary -> (sources, skipped). A folder gives the vector files in it
+    (not its sub-folders). Left out, with the reason: the report, layers whose class field holds 81 / 82 (when
+    there are several files), layers without polygons or features, and a joined boundary written by this tool
+    when other files are there.
+    source = {'path', 'layer', 'name', 'n'}; skipped = [(name, why)]."""
+    rep = Path(report).resolve() if report else None
+    files, skipped, made = [], [], []
+    for p in paths:
+        p = Path(p)
+        if p.is_dir():
+            inside = sorted((q for q in p.iterdir() if q.is_file() and q.suffix.lower() in pc.VECTOR_EXTS),
+                            key=lambda q: q.name.casefold())
+            if not inside:
+                raise UserError(f"the boundary folder {p} holds no vector files. {pc.FORMAT_HINT}")
+            files.extend((q, True) for q in inside)
+        elif p.is_file():
+            if p.suffix.lower() not in pc.VECTOR_EXTS:
+                raise UserError(f"the boundary file {p.name} is not a vector file. {pc.FORMAT_HINT}")
+            files.append((p, False))
+        else:
+            raise UserError(f"boundary file or folder not found: {p}")
+    seen, sources = set(), []
+    several = len(files) > 1                     # one file given on its own is used as it is (as before)
+    for p, in_folder in files:
+        key = p.resolve()
+        if key in seen:
+            continue
+        seen.add(key)
+        if rep is not None and key == rep:
+            skipped.append((p.name, "the harvest report"))
+            continue
+        try:
+            layers = pc.list_layers(p)
+        except UserError:
+            if in_folder:
+                skipped.append((p.name, "not a readable vector layer"))
+                continue
+            raise
+        many = len(layers) > 1                   # read a layer by its name only when the file has several
+        if layer is not None:
+            if layer not in [x[0] for x in layers]:
+                raise UserError(f"the boundary file {p.name} has no layer '{layer}'; its layers: "
+                                + ", ".join(x[0] for x in layers))
+            layers = [x for x in layers if x[0] == layer]
+        polys = pc.polygon_layers(layers)
+        if not polys:
+            skipped.append((p.name, "no polygons"))
+            continue
+        for name, _, n in polys:
+            lay = name if many else None
+            label = p.name + (f" (layer {name})" if lay else "")
+            if not n:
+                skipped.append((label, "no features"))
+            elif several and _looks_like_report(p, lay, class_field):
+                skipped.append((label, "holds the classes 81 / 82: a harvest report"))
+            elif p.stem.endswith((JOINED_SUFFIX, JOINED_SUFFIX + ".tmp")) and p.suffix.lower() == ".gpkg":
+                made.append({"path": p, "layer": lay, "name": label, "n": n})
+            else:
+                sources.append({"path": p, "layer": lay, "name": label, "n": n})
+    if sources:
+        skipped.extend((s["name"], "made by this tool in an earlier run (the joined levels)") for s in made)
+    else:
+        sources = made
+    if not sources:
+        why = "; ".join(f"{n}: {w}" for n, w in skipped)
+        raise UserError("no boundary layer was found in what was given" + (f" ({why})" if why else ""))
+    return sources, skipped
+
+
+def split_stacked(src, fields=None):
+    """A layer made of several layers stacked one under the other (each polygon has a value in only one of the
+    level fields) -> one source per level, or None when the layer is not like that. fields = the level fields
+    when the user gave them; else every field that is filled in some polygons and empty in others is looked at."""
+    n = src["n"]
+    filled = {f: _filled(src["cols"][f]) for f in src["fields"]}
+    if fields:
+        if any(f not in filled for f in fields):
+            return None
+        cand = list(fields)
+    else:
+        cand = [f for f in src["fields"] if 0 < filled[f].sum() < n]
+    if len(cand) < 2 or n < 2 or len(cand) > 60:
+        return None
+    pattern = np.zeros(n, dtype=np.int64)
+    for j, f in enumerate(cand):
+        pattern |= filled[f].astype(np.int64) << j
+    groups = np.unique(pattern)
+    if len(groups) < 2 or (groups == 0).any():
+        return None
+    if fields and any(bin(int(g)).count("1") != 1 for g in groups):
+        return None
+    used = 0
+    for g in groups:                                  # the groups must not share a field
+        if used & int(g):
+            return None
+        used |= int(g)
+    out = []
+    for g in groups:
+        rows = np.flatnonzero(pattern == g)
+        gf = [f for j, f in enumerate(cand) if int(g) >> j & 1]
+        out.append(dict(src, rows=rows, fields=gf, n=len(rows), name=f"{src['name']} ({', '.join(gf)})",
+                        stacked=True))
+    return out
+
+
+def _rows(src, values):
+    return values if src.get("rows") is None else values[src["rows"]]
+
+
+def _name_tokens(src):
+    p = src["path"]
+    text = " ".join(x for x in (p.stem, src.get("layer") or "") if x)
+    return {t.casefold() for t in re.split(r"[\W_]+", text) if t}
+
+
+def pick_field(src):
+    """The field that holds the unit names, when it is clear: the only field with values; else the field named
+    like a word of the file (or layer, or folder) name; else the only text field whose values are all different.
+    None when it is not clear."""
+    fields = [f for f in src["fields"] if _filled(_rows(src, src["cols"][f])).any()]
+    if len(fields) == 1:
+        return fields[0]
+    for words in (_name_tokens(src), {t.casefold() for t in re.split(r"[\W_]+", src["path"].parent.name) if t}):
+        hit = [f for f in fields if f.casefold() in words]
+        if len(hit) == 1:
+            return hit[0]
+    text = []
+    for f in fields:
+        vals = [norm_value(v) for v in _rows(src, src["cols"][f])]
+        if all(isinstance(v, str) and v.strip() for v in vals) and \
+                len({v.strip().casefold() for v in vals}) == len(vals):
+            text.append(f)
+    return text[0] if len(text) == 1 else None
+
+
+def source_fields(src):
+    """[(field, distinct values, two examples)] of a source, like layer_fields."""
+    out = []
+    for f in src["fields"]:
+        vals = [norm_value(v) for v in _rows(src, src["cols"][f])]
+        distinct = sorted({v for v in vals if v is not None}, key=natural_key)
+        out.append((f, len(distinct) + (1 if any(v is None for v in vals) else 0), distinct[:2]))
+    return out
+
+
+def _differing_parts(texts):
+    """The part of each text that differs from the others (common first and last words removed)."""
+    words = [[w for w in re.split(r"[\W_]+", t) if w] for t in texts]
+    if not all(words):
+        return [""] * len(texts)
+    a = 0
+    while all(len(w) > a for w in words) and len({w[a].casefold() for w in words}) == 1:
+        a += 1
+    b = 0
+    while all(len(w) - a > b for w in words) and len({w[len(w) - 1 - b].casefold() for w in words}) == 1:
+        b += 1
+    return [" ".join(w[a:len(w) - b]) for w in words]
+
+
+def level_names(levels):
+    """Column names of the levels: the field names; when two levels use the same field name (e.g. all 'name'),
+    the part of the file (or layer) names that differs."""
+    names = [s["field"] for s in levels]
+    groups = {}
+    for i, n in enumerate(names):
+        groups.setdefault(n.casefold(), []).append(i)
+    for idx in groups.values():
+        if len(idx) < 2:
+            continue
+        for texts in ([levels[i].get("layer") or levels[i]["path"].stem for i in idx],
+                      [levels[i]["path"].parent.name for i in idx]):
+            parts = _differing_parts(texts)
+            if all(parts) and len({x.casefold() for x in parts}) == len(parts):
+                for i, x in zip(idx, parts):
+                    names[i] = clean_text(x, 60)
+                break
+    return unique_headers(names)
+
+
+def _project_clean(src, crs, workers):
+    """Polygons of a source in `crs` (repaired, one polygon per part) and the source row of each."""
+    g, _ = pc.from_wkb_safe(_rows(src, src["wkb"]))
+    keep = ~shapely.is_missing(g)
+    keep[keep] = ~shapely.is_empty(g[keep])
+    if keep.any() and pyproj.CRS(src["crs"]) != pyproj.CRS(crs):
+        g = g.copy()
+        g[keep] = pc.project_geoms(g[keep], src["crs"], crs, workers)
+    return pc.clean_polygons(g, workers, {})
+
+
+def _safe_areas(a, b):
+    """Area of a[i] & b[i] for every pair; a pair GEOS cannot intersect is tried again after a repair."""
+    try:
+        return shapely.area(shapely.intersection(a, b))
+    except Exception:
+        out = np.zeros(len(a))
+        for k in range(len(a)):
+            try:
+                out[k] = shapely.intersection(a[k], b[k]).area
+            except Exception:
+                out[k] = shapely.intersection(shapely.make_valid(shapely.set_precision(a[k], 1e-6)),
+                                              shapely.make_valid(shapely.set_precision(b[k], 1e-6))).area
+        return out
+
+
+def parent_shares(small, big, workers=1, group=None):
+    """For every unit of `small` (prepared by _geoms): the unit of `big` holding the largest share of its area.
+    Returns dict(area, best (-1 = none), best_area, covered (area inside any unit of big), n_parents).
+    group = the unit (name) of every row of big: rows with the same name count as one unit (a unit may be stored
+    as several polygons); best is then a group number.
+    The pairs are found with an STRtree; a part lying wholly inside a bigger unit needs no intersection; the
+    rest are intersected. All of it runs in threads over chunks of the small parts (boundary polygons can have
+    thousands of vertices each, so the costly parts are spread over the chunks)."""
+    sp, srow, n_s = small["parts"], small["prow"], small["n"]
+    bp, brow, n_b = big["parts"], big["prow"], big["n"]
+    if group is not None:
+        brow, n_b = np.asarray(group, dtype=np.int64)[brow], int(np.max(group)) + 1 if len(group) else 0
+    s_area = shapely.area(sp) if len(sp) else np.zeros(0)
+    area = np.bincount(srow, weights=s_area, minlength=n_s) if len(sp) else np.zeros(n_s)
+    best = np.full(n_s, -1, dtype=np.int64)
+    best_area, covered, n_par = np.zeros(n_s), np.zeros(n_s), np.zeros(n_s, dtype=np.int64)
+    if not len(sp) or not len(bp):
+        return dict(area=area, best=best, best_area=best_area, covered=covered, n_parents=n_par)
+    tree = STRtree(bp)          # (no shapely.prepare here: a prepared geometry must not be used by two threads)
+
+    def one(ix):
+        si, bi = tree.query(sp[ix], predicate="intersects")
+        si = ix[si]
+        whole = shapely.contains(bp[bi], sp[si])
+        a = np.where(whole, s_area[si], 0.0)
+        rest = np.flatnonzero(~whole)
+        if len(rest):
+            a[rest] = _safe_areas(sp[si[rest]], bp[bi[rest]])
+        return si, bi, a
+    w = max(1, min(workers, len(sp)))
+    order = np.argsort(-shapely.get_num_coordinates(sp), kind="stable")
+    chunks = [np.sort(order[k::w * 4]) for k in range(min(len(sp), w * 4))]
+    if w == 1:
+        got = [one(np.arange(len(sp)))]
+    else:
+        with ThreadPoolExecutor(w) as ex:
+            got = list(ex.map(one, chunks))
+    si = np.concatenate([g[0] for g in got])
+    bi = np.concatenate([g[1] for g in got])
+    a = np.concatenate([g[2] for g in got])
+    key = srow[si].astype(np.int64) * n_b + brow[bi]
+    uk, inv = np.unique(key, return_inverse=True)
+    s = np.bincount(inv, weights=a)
+    ok = s > pc.NOISE_M2
+    uk, s = uk[ok], s[ok]
+    r, b = uk // n_b, uk % n_b
+    np.add.at(covered, r, s)
+    np.add.at(n_par, r, 1)
+    order = np.lexsort((-s, r))
+    first = order[np.r_[True, r[order][1:] != r[order][:-1]]] if len(order) else order
+    best[r[first]] = b[first]
+    best_area[r[first]] = s[first]
+    return dict(area=area, best=best, best_area=best_area, covered=covered, n_parents=n_par)
+
+
+def _work_crs(sources):
+    """A metre CRS for comparing the layers before the area projection is known: the UTM zone of the data."""
+    for s in sources:
+        g, _ = pc.from_wkb_safe(_rows(s, s["wkb"]))
+        g = g[~shapely.is_missing(g)]
+        if len(g) and s["crs"]:
+            return pc.resolve_area_crs(None, s["crs"], tuple(shapely.total_bounds(g)), warn=False)
+    raise UserError("the boundary files have no polygons with a coordinate system")
+
+
+def _geoms(plan, i, crs, workers):
+    lv = plan["levels"][i]
+    cache = lv.setdefault("_geoms", {})
+    k = crs_text(pyproj.CRS(crs))
+    if k not in cache:
+        parts, prow = _project_clean(lv, crs, workers)
+        cache.clear()
+        cache[k] = {"parts": parts, "prow": prow, "n": lv["n"]}
+    return cache[k]
+
+
+def name_groups(src):
+    """(group number of every row, the name of every group): rows with the same name are one unit."""
+    names = [norm_value(v) for v in _rows(src, src["cols"][src["field"]])]
+    seen = {}
+    grp = np.array([seen.setdefault(v, len(seen)) for v in names], dtype=np.int64)
+    return grp, list(seen)
+
+
+def _contains_score(plan, big, small, crs, workers):
+    key = (big, small, crs_text(pyproj.CRS(crs)))
+    cache = plan.setdefault("_scores", {})
+    if key in cache:
+        return cache[key]
+    sh = parent_shares(_geoms(plan, small, crs, workers), _geoms(plan, big, crs, workers), workers,
+                       name_groups(plan["levels"][big])[0])
+    tot = sh["area"].sum()
+    cache[key] = sh["best_area"].sum() / tot if tot > 0 else 0.0
+    return cache[key]
+
+
+def _own_title(lv):
+    """A title the user typed (None when it is only the field name again)."""
+    t = clean_text(lv.get("title") or "", 250)
+    return t if t and t != lv["field"] else None
+
+
+def plan_boundary(paths, report=None, class_field=None, levels=None, layer=None, workers=1, ask_field=None,
+                  fallback_crs=None):
+    """Work out the levels of a boundary given as several files, a folder or one stacked file.
+
+    levels = None (automatic), or the user's choice: [{'field', 'title'}] (flags: matched to the files by field
+    name, else one per file in the order given) or [{'file', 'layer', 'field', 'title'}] (question mode).
+    Returns None when the boundary is one ordinary layer (all level fields in every polygon); else the plan:
+    {'levels': [source with 'field', 'name', 'title'] from the largest unit inwards, 'skipped', 'stacked',
+    'given', 'notes'}. ask_field(source) asks for the name field when it is not clear (question mode).
+    fallback_crs = the coordinate system taken when no boundary file has one (the report's)."""
+    paths = [Path(p) for p in paths]
+    sources, skipped = boundary_sources(paths, report, class_field, layer)
+    notes = []
+    for s in sources:                                 # one file: the attributes tell first whether it is stacked
+        s.update(_read_layer(s["path"], s["layer"], geometry=len(sources) > 1))
+    stacked = False
+    full = bool(levels) and all(lv.get("file") for lv in levels)
+    if len(sources) == 1:
+        one = sources[0]
+        fields = [lv["field"] for lv in levels] if levels and not full else None
+        parts = split_stacked(one, fields)
+        if parts is None:
+            if full:
+                raise UserError(f"the boundary file {one['name']} cannot be split into its levels any more; "
+                                f"answer the questions again")
+            return None
+        one.update(_read_layer(one["path"], one["layer"]))
+        parts = split_stacked(one, fields)
+        sources, stacked = parts, True
+        notes.append(f"boundary: {one['name']} holds {len(parts)} layers stacked one under the other (each polygon "
+                     f"has a value in only one of the fields {', '.join(f for s in parts for f in s['fields'])}); "
+                     f"it is split into one layer per level and joined.")
+    missing = [s["name"] for s in sources if not s["crs"]]
+    if missing:
+        known = {pyproj.CRS(s["crs"]) for s in sources if s["crs"]}
+        if not known and fallback_crs:
+            known = {pyproj.CRS(fallback_crs)}
+        if len(known) != 1:
+            raise UserError(f"the boundary file {missing[0]} has no coordinate system (.prj missing). Save it again "
+                            f"with its real coordinate system.")
+        c = next(iter(known))
+        for s in sources:
+            if not s["crs"]:
+                s["crs"] = crs_text(c)
+        notes.append(f"boundary: {', '.join(missing)} {'has' if len(missing) == 1 else 'have'} no coordinate system; "
+                     f"taken to be {pc.crs_label(c)} like the other files.")
+    given = bool(levels)
+    if full:                                          # question mode: file, layer and field of every level
+        chosen = []
+        for lv in levels:
+            hit = [s for s in sources if s["path"].resolve() == Path(lv["file"]).resolve()
+                   and (s.get("layer") or None) == (lv.get("layer") or None)
+                   and (not s.get("stacked") or lv["field"] in s["fields"])]
+            if not hit or lv["field"] not in hit[0]["fields"]:
+                raise UserError(f"the boundary file {Path(lv['file']).name} has no field '{lv['field']}' any more; "
+                                f"answer the questions again")
+            chosen.append(dict(hit[0], field=lv["field"], title=_own_title(lv)))
+        used = {id(s) for s in sources if any(s["path"] == c["path"] and s.get("layer") == c.get("layer")
+                                              and s["fields"] == c["fields"] for c in chosen)}
+        skipped.extend((s["name"], "left out by you") for s in sources if id(s) not in used)
+    elif given and stacked:
+        chosen = [dict(s, field=s["fields"][0], title=_own_title(lv))
+                  for lv in levels for s in sources if s["fields"] == [lv["field"]]]
+    elif given:
+        fields = [lv["field"] for lv in levels]
+        holders = [[s for s in sources if f in s["fields"]] or
+                   [s for s in sources if f.casefold() in {x.casefold() for x in s["fields"]}] for f in fields]
+        if all(len(h) == 1 for h in holders) and len({id(h[0]) for h in holders}) == len(fields):
+            chosen = []
+            for lv, h in zip(levels, holders):
+                f = lv["field"] if lv["field"] in h[0]["fields"] else \
+                    [x for x in h[0]["fields"] if x.casefold() == lv["field"].casefold()][0]
+                chosen.append(dict(h[0], field=f, title=_own_title(lv)))
+            skipped.extend((s["name"], "none of the --levels fields") for s in sources
+                           if all(s is not h[0] for h in holders))
+        elif len(fields) == len(sources):             # one field per file, in the order the files are given
+            chosen = []
+            for lv, s in zip(levels, sources):
+                low = [x for x in s["fields"] if x.casefold() == lv["field"].casefold()]
+                f = lv["field"] if lv["field"] in s["fields"] else (low[0] if len(low) == 1 else None)
+                if f is None:
+                    raise UserError(f"the boundary file {s['name']} has no field '{lv['field']}'; its fields: "
+                                    + (", ".join(s["fields"]) or "none") + ". Give one field per boundary file in "
+                                    "--levels, in the order of the files.")
+                chosen.append(dict(s, field=f, title=_own_title(lv)))
+        else:
+            raise UserError(f"--levels has {pc.plural(len(fields), 'field')} for "
+                            f"{pc.plural(len(sources), 'boundary file')}"
+                            f" ({', '.join(s['name'] for s in sources)}). Give one field per file, in the order of "
+                            f"the files, or leave --levels out to let the tool find them.")
+    else:
+        chosen, unclear = [], []
+        for s in sources:
+            f = pick_field(s)
+            if f is None:
+                if not any(_filled(_rows(s, s["cols"][x])).any() for x in s["fields"]):
+                    raise UserError(f"the boundary file {s['name']} has no field with unit names (no attribute "
+                                    f"values)")
+                if ask_field is None:
+                    unclear.append(s)
+                    continue
+                f = ask_field(s)
+            chosen.append(dict(s, field=f, title=None))
+        if unclear:
+            raise UserError(
+                "cannot tell which field holds the unit names in " + "; ".join(
+                    f"{s['name']} (fields: {', '.join(s['fields'])})" for s in unclear)
+                + ". Give one field per boundary file with --levels, in the order of the files "
+                  "(or run without arguments: the tool then asks).")
+    if not chosen:
+        raise UserError("no level was chosen")
+    if len(chosen) == 1:
+        raise UserError(f"only one boundary layer is left ({chosen[0]['name']}); give it as the boundary on its "
+                        f"own, with its level fields")
+    plan = {"levels": chosen, "skipped": skipped, "stacked": stacked, "given": given, "notes": notes}
+    crs = _work_crs(chosen)
+    plan["work_crs"] = crs
+    counts = [s["n"] for s in chosen]
+    if not given:
+        # fewest polygons = largest level. When two levels have nearly as many polygons (less than twice), the
+        # count can mislead (a unit may be drawn as several polygons), so containment decides: the level whose
+        # units hold the other's units more completely is the larger one.
+        idx = sorted(range(len(chosen)), key=lambda i: (counts[i], i))
+        moved = True
+        while moved:
+            moved = False
+            for k in range(len(idx) - 1):
+                i, j = idx[k], idx[k + 1]
+                if counts[j] < 2 * counts[i] and \
+                        _contains_score(plan, j, i, crs, workers) > _contains_score(plan, i, j, crs, workers) + 1e-6:
+                    idx[k], idx[k + 1] = j, i
+                    moved = True
+        plan["levels"] = [chosen[i] for i in idx]
+        plan.pop("_scores", None)                     # (its keys were positions in the old order)
+    elif any(a > b for a, b in zip(counts, counts[1:])):
+        notes.append("boundary: the levels are used in the order you gave (" + " > ".join(
+            f"{s['field']} ({c:,})" for s, c in zip(chosen, counts)) + "), although a level above has more "
+            "polygons than a level below it. Usually the largest units come first and have the fewest polygons.")
+    names = level_names(plan["levels"])
+    for lv, n in zip(plan["levels"], names):
+        lv["level"] = n
+    if stacked and not given:
+        # found from the attributes alone: fields filled in some rows and empty in others may also be notes of an
+        # ordinary layer. Stacked levels must lie inside each other; if they do not, the file is one ordinary layer.
+        try:
+            join_levels(plan, crs, workers)
+        except UserError:
+            return None
+    return plan
+
+
+def join_levels(plan, area_crs, workers=1):
+    """Give every unit of the smallest level the name of the unit of each bigger level that holds the largest
+    share of its area (areas in area_crs). Fills plan['values'] (one list per level, rows of the smallest layer)
+    and plan['facts']; UserError when the layers do not belong together."""
+    k = crs_text(pyproj.CRS(area_crs))
+    if plan.get("joined_crs") == k:
+        return plan
+    lv = plan["levels"]
+    last = len(lv) - 1
+    small = _geoms(plan, last, area_crs, workers)
+    s_box = shapely.box(*shapely.total_bounds(small["parts"])) if len(small["parts"]) else None
+    values, facts = [], []
+    for i in range(last):
+        big = _geoms(plan, i, area_crs, workers)
+        b_box = shapely.box(*shapely.total_bounds(big["parts"])) if len(big["parts"]) else None
+        if s_box is None or b_box is None or not s_box.intersects(b_box):
+            raise UserError(
+                f"the boundary files do not belong together: {lv[last]['name']} ({lv[last]['level']}) and "
+                f"{lv[i]['name']} ({lv[i]['level']}) do not cover the same place. Check that all the files are of "
+                f"the same area and that each has its real coordinate system.")
+        grp, gnames = name_groups(lv[i])
+        sh = parent_shares(small, big, workers, grp)
+        tot = sh["area"].sum()
+        outside = float(np.clip(sh["area"] - sh["covered"], 0, None).sum())
+        if tot > 0 and outside / tot > MAX_OUTSIDE:
+            raise UserError(
+                f"the boundary files do not belong together: {100 * outside / tot:.0f} % of the area of the "
+                f"{lv[last]['level']} units ({lv[last]['name']}) lies outside every {lv[i]['level']} unit "
+                f"({lv[i]['name']}). Check that the files are of the same area and the same date, and that each "
+                f"has its real coordinate system.")
+        val = [gnames[b] if b >= 0 else None for b in sh["best"]]
+        has = sh["area"] > 0
+        share = np.divide(sh["best_area"], sh["area"], out=np.zeros(len(has)), where=has)
+        facts.append({"level": lv[i]["level"], "split": int((has & (sh["best"] >= 0) & (share < SPLIT_SHARE)
+                                                               & (sh["n_parents"] >= 2)).sum()),
+                      "part_out": int((has & (sh["best"] >= 0) & (share < SPLIT_SHARE) & (sh["n_parents"] == 1)).sum()),
+                      "none": int((has & (sh["best"] < 0)).sum()), "outside": outside / tot if tot else 0.0})
+        values.append(val)
+    values.append([norm_value(v) for v in _rows(lv[last], lv[last]["cols"][lv[last]["field"]])])
+    plan.update(values=values, facts=facts, joined_crs=k)
+    return plan
+
+
+def join_lines(plan):
+    """Plain sentences on how well the units fit into the bigger units (for the summary and the NOTE)."""
+    lv = plan["levels"]
+    small = lv[-1]["level"]
+    out = []
+    for f in plan["facts"]:
+        if f["split"]:
+            out.append(f"{pc.plural(f['split'], small + ' unit')} of {lv[-1]['n']:,} lie in two or more "
+                       f"{f['level']} units (less than 99.9 % in one); each takes the name of the one that holds most "
+                       f"of it.")
+        if f["part_out"]:
+            out.append(f"{pc.plural(f['part_out'], small + ' unit')} lie partly outside every {f['level']} unit "
+                       f"(less than 99.9 % inside); each takes the name of the unit it touches.")
+        if f["none"]:
+            out.append(f"{pc.plural(f['none'], small + ' unit')} lie in no {f['level']} unit; shown as "
+                       f"'{NO_VALUE}'.")
+    if not out:
+        out.append("Every unit lies inside one bigger unit.")
+    return out
+
+
+def plan_summary(plan):
+    """The lines shown before the run: levels, files used, files skipped, how well the units fit."""
+    lv = plan["levels"]
+    lines = ["Levels found: " + " > ".join(f"{x.get('title') or x['level']} ({pc.plural(x['n'], 'polygon')})"
+                                          if i == 0 else f"{x.get('title') or x['level']} ({x['n']:,})"
+                                          for i, x in enumerate(lv))]
+    lines.append("Files used: " + "; ".join(f"{x['name']} (field {x['field']})" for x in lv))
+    if plan["skipped"]:
+        lines.append("Skipped: " + "; ".join(f"{n} ({why})" for n, why in plan["skipped"]))
+    if "facts" in plan:
+        lines.extend(join_lines(plan))
+    return lines
+
+
+def plan_levels(plan):
+    """The levels of a plan as run() takes them back: [{'file', 'layer', 'field', 'title'}]."""
+    return [{"file": str(x["path"]), "layer": x.get("layer"), "field": x["field"],
+             "title": x.get("title") or x["level"]} for x in plan["levels"]]
+
+
+def plan_crs_bounds(plan):
+    """Coordinate system and bounds (in it) of the smallest level: the polygons the joined boundary will have."""
+    small = plan["levels"][-1]
+    g, _ = pc.from_wkb_safe(_rows(small, small["wkb"]))
+    g = g[~shapely.is_missing(g)]
+    g = g[~shapely.is_empty(g)]
+    return small["crs"], (tuple(float(v) for v in shapely.total_bounds(g)) if len(g) else None)
+
+
+def joined_path(out):
+    out = Path(out)
+    return out.with_name(out.stem + JOINED_SUFFIX + ".gpkg")
+
+
+def write_joined(plan, path):
+    """The joined boundary as one GeoPackage: the polygons of the smallest level exactly as they are in their
+    file (same geometry, same order, same coordinate system) with one field per level."""
+    path = Path(path)
+    small = plan["levels"][-1]
+    if any(path.resolve() == x["path"].resolve() for x in plan["levels"]):
+        raise UserError(f"the joined boundary {path.name} would replace one of the boundary files; choose another "
+                        f"output name")
+    data = []
+    for vals in plan["values"]:
+        nums = [v for v in vals if v is not None]
+        if nums and all(isinstance(v, int) for v in nums):
+            if len(nums) == len(vals):
+                data.append(np.array(vals, dtype=np.int64))
+            else:
+                data.append(np.array([np.nan if v is None else float(v) for v in vals]))
+        elif nums and all(isinstance(v, (int, float)) for v in nums):
+            data.append(np.array([np.nan if v is None else float(v) for v in vals]))
+        else:
+            data.append(np.array([None if v is None else str(v) for v in vals], dtype=object))
+    tmp = path.with_name(path.stem + ".tmp" + path.suffix)
+    for p in (tmp, Path(str(tmp) + "-wal"), Path(str(tmp) + "-shm")):
+        if p.exists():
+            p.unlink()
+    try:
+        pyogrio.raw.write(str(tmp), geometry=_rows(small, small["wkb"]), field_data=data,
+                          fields=[x["level"] for x in plan["levels"]], geometry_type="Unknown", crs=small["crs"],
+                          driver="GPKG", layer=JOINED_LAYER)
+        os.replace(tmp, path)
+    except OSError as e:
+        raise UserError(f"cannot write the joined boundary {path} ({e}). Close it if it is open in QGIS or "
+                        f"another program, and run again.")
+    finally:
+        for p in (tmp, Path(str(tmp) + "-wal"), Path(str(tmp) + "-shm")):
+            try:
+                p.unlink()
+            except OSError:
+                pass
+    return path
 
 
 def assign_areas(crop, codes, bparts, bunit, n_units, n_codes, workers=1):
@@ -2123,11 +2850,13 @@ def detect_kind(now_tot, prev_tot, prev_harv, eps):
 def run(boundary, levels, report, date, out, previous=None, utm=None, unit=None, class_field=None,
         allow_non_utm=False, pivot=True, boundary_layer=None, report_layer=None, workers=None,
         class_names=None, code_map=None, report_kind="auto", confirm_kind=None, empty_units=None,
-        confirm_empty=None):
-    """levels = [{'field': name, 'title': title}] from the largest unit inwards; date = 'YYYY-MM-DD';
-    class_names = {code: name} for the codes other than 81 / 82 (a name replaces the code in the headers);
-    report_kind = 'auto', 'cumulative' or 'incremental' (see detect_kind); confirm_kind(kind, sure, facts) -> kind
-    lets question mode ask the user."""
+        confirm_empty=None, level_titles=None):
+    """boundary = one layer, or several files (one per level), a folder, or one file of stacked layers (a list of
+    paths, or a text with several paths); levels = [{'field': name, 'title': title}] from the largest unit
+    inwards (with several boundary files it may be empty: found automatically; see plan_boundary);
+    date = 'YYYY-MM-DD'; class_names = {code: name} for the codes other than 81 / 82 (a name replaces the code in
+    the headers); report_kind = 'auto', 'cumulative' or 'incremental' (see detect_kind); confirm_kind(kind, sure,
+    facts) -> kind lets question mode ask the user; level_titles = column titles of levels found automatically."""
     if empty_units not in (None, "keep", "drop"):
         raise UserError("empty units must be keep or drop")
     if report_kind not in ("auto",) + KINDS:
@@ -2135,7 +2864,10 @@ def run(boundary, levels, report, date, out, previous=None, utm=None, unit=None,
     pc.start_clock()
     t0 = time.time()
     unit = pc.get_unit(unit)
-    boundary, report, out = Path(boundary).resolve(), Path(report).resolve(), Path(out).resolve()
+    report, out = Path(report).resolve(), Path(out).resolve()
+    b_paths = [p.resolve() for p in as_paths(boundary)]
+    if not b_paths:
+        raise UserError("give the boundary layer")
     previous = Path(previous).resolve() if previous else None
     workers = max(1, min(workers or pc.n_cpus(), pc.n_cpus()))
     if out.suffix.lower() != ".xlsx":
@@ -2148,19 +2880,40 @@ def run(boundary, levels, report, date, out, previous=None, utm=None, unit=None,
     if lock:
         raise UserError(f"the output {out.name} is open in another program ({lock}). Close it in Excel and run "
                         f"again, or choose another output name.")
-    for p, what, lay, flag in ((boundary, "boundary", boundary_layer, "--boundary-layer"),
-                               (report, "report", report_layer, "--report-layer")):
+    single = len(b_paths) == 1 and not b_paths[0].is_dir()
+    checks = [(report, "report", report_layer, "--report-layer")]
+    if single:
+        checks.insert(0, (b_paths[0], "boundary", boundary_layer, "--boundary-layer"))
+    elif boundary_layer:
+        raise UserError("--boundary-layer works only with one boundary file")
+    for p, what, lay, flag in checks:
         if not p.is_file():
             raise UserError(f"{what} file not found: {p}")
         if p.suffix.lower() not in pc.VECTOR_EXTS:
             raise UserError(f"the {what} layer must be a vector file. {pc.FORMAT_HINT}")
         pc.choose_layer(p, lay, what, flag)
-    levels = check_levels([dict(field=lv["field"], title=clean_text(lv.get("title") or lv["field"], 250)
-                                or lv["field"]) for lv in levels], boundary)
     class_field = resolve_class_field(report, class_field)
-    date = dt.date.fromisoformat(str(date)).isoformat()
+    levels = [dict(lv) for lv in (levels or [])]
     notes, warns = [], []
-    rcrs, bcrs = layer_crs(report), layer_crs(boundary)
+    rcrs = layer_crs(report)
+    pc.tick("reading the boundary files" if not single else "looking at the boundary layer")
+    plan = plan_boundary(b_paths, report, class_field, levels or None,
+                         pc.layer_kw(b_paths[0]).get("layer") if single else None, workers, fallback_crs=rcrs)
+    if plan is None:
+        boundary = b_paths[0]
+        if not levels:
+            raise UserError(f"choose the level fields of the boundary layer {boundary.name} (--levels); its fields: "
+                            + (", ".join(str(n) for n in pc.vector_info(boundary).get("fields", [])) or "none"))
+        levels = check_levels([dict(field=lv["field"], title=clean_text(lv.get("title") or lv["field"], 250)
+                                    or lv["field"]) for lv in levels], boundary)
+        bcrs, bb, b_name = layer_crs(boundary), layer_bounds(boundary), boundary.name
+    else:
+        if plan["skipped"]:
+            notes.append("boundary: left out " + "; ".join(f"{n} ({why})" for n, why in plan["skipped"]) + ".")
+        notes.extend(plan["notes"])
+        bcrs, bb = plan_crs_bounds(plan)
+        b_name = plan["levels"][-1]["name"]
+    date = dt.date.fromisoformat(str(date)).isoformat()
     assume = {}
     if not rcrs and not bcrs:
         raise UserError("neither the report nor the boundary layer has a coordinate system (.prj missing)")
@@ -2172,15 +2925,38 @@ def run(boundary, levels, report, date, out, previous=None, utm=None, unit=None,
         notes.append(f"the report has no coordinate system; it is taken to be {pc.crs_label(bcrs)} like the boundary.")
     for n in notes:
         print(f"NOTE: {n}")
-    rb, bb = layer_bounds(report), layer_bounds(boundary)
+    rb = layer_bounds(report)
     bounds = rb or bb
     if bounds is None:
         raise UserError("the report and the boundary layer have no features")
     pc.check_degrees("report", report.name, rcrs or bcrs, rb, declared=bool(rcrs))
-    pc.check_degrees("boundary layer", boundary.name, bcrs or rcrs, bb, declared=bool(bcrs))
+    pc.check_degrees("boundary layer", b_name, bcrs or rcrs, bb, declared=bool(bcrs))
     if rb is not None and bb is not None:
-        pc.check_same_place("report", report.name, rcrs or bcrs, rb, "boundary layer", boundary.name, bcrs or rcrs, bb)
+        pc.check_same_place("report", report.name, rcrs or bcrs, rb, "boundary layer", b_name, bcrs or rcrs, bb)
     area_crs = pc.resolve_area_crs(utm, rcrs or bcrs, bounds, allow_non_utm)
+    sources = None
+    if plan is not None:
+        pc.tick(f"joining {len(plan['levels'])} boundary levels")
+        join_levels(plan, area_crs, workers)
+        for line in join_lines(plan):
+            n = "boundary: " + line[0].lower() + line[1:]
+            print(f"NOTE: {n}")
+            notes.append(n)
+        boundary = write_joined(plan, joined_path(out))
+        sources = [{"file": file_sig(x["path"]), "layer": x.get("layer"), "field": x["field"], "level": x["level"]}
+                   for x in plan["levels"]]
+        if level_titles:
+            if len(level_titles) != len(plan["levels"]):
+                raise UserError(f"--level-titles has {len(level_titles)} titles, but the boundary has "
+                                f"{len(plan['levels'])} levels (" + " > ".join(x["level"] for x in plan["levels"])
+                                + "); give one title per level")
+            for x, t in zip(plan["levels"], level_titles):
+                x["title"] = clean_text(t, 250) or None
+        titles = {x["level"]: x.get("title") for x in plan["levels"]}
+        levels = check_levels([dict(field=x["level"], title=clean_text(titles[x["level"]] or x["level"], 250)
+                                    or x["level"]) for x in plan["levels"]], boundary)
+        if assume.get("boundary"):
+            assume.pop("boundary")
 
     prev_meta, prev_values, labels = None, {}, {}
     if previous:
@@ -2188,6 +2964,9 @@ def run(boundary, levels, report, date, out, previous=None, utm=None, unit=None,
             notes.append(f"the new workbook replaces the previous one ({out.name}); its history is carried over.")
             print(f"NOTE: {notes[-1]}")
         prev_meta, prev_values, read_lab = read_previous(previous)
+        if plan is not None and all(lv["title"] == lv["field"] for lv in levels):     # titles of the season
+            old = {x["field"]: x.get("title") for x in prev_meta["levels"]}
+            levels = [dict(lv, title=old.get(lv["field"]) or lv["title"]) for lv in levels]
         for n in check_previous(prev_meta, levels, unit, area_crs, date, boundary):
             print(f"NOTE: {n}")
             notes.append(n)
@@ -2217,6 +2996,7 @@ def run(boundary, levels, report, date, out, previous=None, utm=None, unit=None,
                 notes.append(n)
 
     info = {"boundary": str(boundary), "report": str(report), "out": str(out), "date": date,
+            "boundary_sources": [str(p) for p in b_paths] if plan is not None else None,
             "previous": str(previous) if previous else None, "utm": crs_text(area_crs), "unit": unit.key,
             "levels": levels, "class_field": class_field, "pivot": bool(pivot),
             "boundary_layer": pc.layer_kw(boundary).get("layer"), "report_layer": pc.layer_kw(report).get("layer"),
@@ -2226,7 +3006,7 @@ def run(boundary, levels, report, date, out, previous=None, utm=None, unit=None,
     try:
         res = _run(boundary, levels, report, date, out, previous, area_crs, unit, class_field, pivot, workers,
                    prev_meta, prev_values, labels, notes, warns, assume, t0, code_map, report_kind, confirm_kind,
-                   empty_units, confirm_empty)
+                   empty_units, confirm_empty, sources)
     except KeyboardInterrupt:
         save_last_run(dict(info, status="interrupted"))
         raise
@@ -2239,7 +3019,7 @@ def run(boundary, levels, report, date, out, previous=None, utm=None, unit=None,
 
 def _run(boundary, levels, report, date, out, previous, area_crs, unit, class_field, pivot, workers,
          prev_meta, prev_values, labels, notes, warns, assume, t0, code_map=None, report_kind="auto",
-         confirm_kind=None, empty_units=None, confirm_empty=None):
+         confirm_kind=None, empty_units=None, confirm_empty=None, sources=None):
     fields = [lv["field"] for lv in levels]
     code_map = dict(code_map or {})
     if code_map:
@@ -2425,6 +3205,8 @@ def _run(boundary, levels, report, date, out, previous, area_crs, unit, class_fi
             "levels": levels, "boundary": file_sig(boundary), "reports": reports,
             "labels": [{"code": c, "date": d, "text": t} for (c, d), t in sorted(labels.items())],
             "code_map": code_map, "empty_units": empty_units, "written": time.strftime("%Y-%m-%d %H:%M:%S")}
+    if sources:
+        meta["boundary_sources"] = sources              # the files the joined boundary was made from
     wb, facts = build_workbook(tab, levels, unit, area_crs, meta,
                                {"report": report.name, "boundary": boundary.name},
                                previous.name if previous else None, pivot)
@@ -2442,7 +3224,8 @@ def _run(boundary, levels, report, date, out, previous, area_crs, unit, class_fi
     res = {"written": str(written), "out": str(out), "totals": tot, "file_total": file_total, "table_total": table_total,
            "check_ok": ok, "kind": kind, "carried": carried, "prev_total": prev_T if prev_meta else None, "rows": len(tab.keys), "left_out": len(tab.left_out), "no_crop": len(tab.no_crop), "left_out_area": tab.left_out_area,
            "outside": outside_now, "warnings": warns, "notes": notes, "dates": tab.dates, "facts": facts,
-           "values": values, "codes": rep["codes"], "unit": unit.key}
+           "values": values, "codes": rep["codes"], "unit": unit.key,
+           "joined": str(boundary) if sources else None}
     print_result(tab, res, unit, area_crs, written, previous, levels, time.time() - t0, rep)
     return res
 
@@ -2517,6 +3300,9 @@ def print_result(tab, res, unit, area_crs, written, previous, levels, seconds, r
                 (f"  Unit        : {unit.text}",),
                 (f"  Reports     : {len(tab.dates)} ({', '.join(dmy(d) for d in tab.dates)})",)]
     files = [(f"  Workbook : {written}",)]
+    if res.get("joined"):
+        files.extend(pc.wrap_rows(f"Boundary : {res['joined']} (the boundary files joined into one layer; "
+                                  f"use it for the next reports or open it in QGIS)"))
     if previous:
         files.append((f"  Previous : {previous}",))
     if not res["facts"].get("pivot"):
@@ -2651,23 +3437,168 @@ def _prev_check(levels, boundary_fields):
     return check
 
 
+def paths_text(paths):
+    """Paths as one answer: one path, or several separated by '; '."""
+    if isinstance(paths, (str, Path)):
+        return str(paths)
+    return "; ".join(str(p) for p in paths) if paths else None
+
+
+def _boundary_check(a):
+    """The answer to the boundary question: one file, several files or a folder -> list of Paths."""
+    paths = [Path(p) for p in split_paths(a)]
+    if not paths:
+        return None, "Please type an answer."
+    for p in paths:
+        if not p.exists():
+            return None, f"File or folder not found: {p}. Paste the full path (several files: separate them with ;)."
+        if p.is_file() and p.suffix.lower() not in pc.VECTOR_EXTS:
+            return None, f"{p.name}: the boundary must be a vector file. {pc.FORMAT_HINT}"
+    if len(paths) == 1 and paths[0].is_file():
+        try:
+            pc.list_layers(paths[0])
+        except UserError as e:
+            return None, str(e)[0].upper() + str(e)[1:]
+    return paths, None
+
+
+def ask_source_field(src):
+    """Question mode: the one question asked when the name field of a boundary file is not clear."""
+    fields = source_fields(src)
+    names = [f[0] for f in fields]
+    print(f"   {src['name']} has {len(names)} fields and the tool cannot tell which one holds the unit names:")
+    for line in field_list_lines(fields):
+        print(line)
+
+    def check(a):
+        a = a.strip()
+        if a.isdigit() and 1 <= int(a) <= len(names):
+            return names[int(a) - 1], None
+        low = [x for x in names if x.casefold() == a.casefold()]
+        return (low[0], None) if len(low) == 1 else (None, f"Type a number from 1 to {len(names)} or a field name.")
+    return pc.ask_text(f"   Field with the unit names in {src['path'].name}", None, check)
+
+
+def edit_plan(plan):
+    """Question mode, 'e' at the summary: change the order of the files (or leave one out), the field of a file
+    and the column titles. Returns the levels for plan_boundary."""
+    lv = plan["levels"]
+    print("   Files, largest unit first:")
+    for i, x in enumerate(lv, 1):
+        print(f"   {i}) {x['name']} - field {x['field']} ({pc.plural(x['n'], 'polygon')})")
+
+    def o_check(a):
+        nums = [t for t in re.split(r"[\s,;>]+", a.strip()) if t]
+        if not all(t.isdigit() and 1 <= int(t) <= len(lv) for t in nums):
+            return None, (f"Type numbers from 1 to {len(lv)}, largest unit first, e.g. "
+                          f"{','.join(map(str, range(len(lv), 0, -1)))}.")
+        nums = [int(t) for t in nums]
+        if len(set(nums)) != len(nums):
+            return None, "Each number only once."
+        if len(nums) < 2:
+            return None, "Keep at least two files (one file on its own: give it as the only boundary file)."
+        return nums, None
+    order = pc.ask_text("   Order, largest unit first (leave a number out to leave that file out)",
+                        ",".join(str(i) for i in range(1, len(lv) + 1)), o_check)
+    out = []
+    for k in order:
+        x = lv[k - 1]
+        fields = source_fields(x)
+        names = [f[0] for f in fields]
+        field = x["field"]
+        if len(names) > 1:
+            print(f"   Fields of {x['name']}:")
+            for line in field_list_lines(fields):
+                print(line)
+
+            def f_check(a, names=names):
+                a = a.strip()
+                if a.isdigit() and 1 <= int(a) <= len(names):
+                    return names[int(a) - 1], None
+                low = [n for n in names if n.casefold() == a.casefold()]
+                if len(low) == 1:
+                    return low[0], None
+                return None, f"Type a number from 1 to {len(names)} or a field name."
+            field = pc.ask_text(f"   Field with the unit names in {x['path'].name}", str(names.index(field) + 1),
+                                f_check)
+
+        def t_check(a):
+            t = clean_text(a, 250)
+            return (t, None) if t else (None, "Type a title, or press Enter to keep the one in [ ].")
+        title = pc.ask_text("   Column title for this level", x.get("title") or (x["level"] if field == x["field"]
+                                                                               else field), t_check)
+        out.append({"file": str(x["path"]), "layer": x.get("layer"), "field": field, "title": title})
+    return out
+
+
+def confirm_plan(plan, paths, report=None, class_field=None, layer=None, workers=1):
+    """Question mode: one summary of the levels found and one question. Enter = go on; e = change."""
+    while True:
+        join_levels(plan, plan["work_crs"], workers)
+        print()
+        for line in plan_summary(plan):
+            print(f"   {line}")
+        while True:
+            ans = pc._input("   Is this right? [Y = yes, e = change]: ").strip().lower()
+            if ans in ("", "y", "yes", "e", "edit", "n", "no", "c", "change"):
+                break
+            print("   Type y (or press Enter) if it is right, e to change it.")
+        if ans in ("", "y", "yes"):
+            return plan
+        specs = edit_plan(plan)
+        plan = plan_boundary(paths, report, class_field, specs, layer, workers)
+
+
+def ask_boundary(defaults, workers):
+    """Question 1. One ordinary layer: (path, None, layer). Several files, a folder or one file of stacked layers:
+    (paths, plan, layer) after the summary was confirmed. A file that cannot be used is said and asked again."""
+    while True:
+        paths = pc.ask_text("1) Boundary layer (.shp / .gpkg / .geojson; several files, one per level, or a folder "
+                            "also work)", paths_text(defaults.get("boundary")), _boundary_check)
+        single = len(paths) == 1 and paths[0].is_file()
+        layer = pc.ask_layer(paths[0], "boundary layer") if single else None
+        old = defaults.get("levels") or []
+        given = old if old and all(lv.get("file") for lv in old) and \
+            paths_text(paths) == paths_text(defaults.get("boundary")) else None
+        try:
+            plan = plan_boundary(paths, None, None, given, layer if single and pc.layer_kw(paths[0]) else None,
+                                 workers, ask_field=ask_source_field)
+            if plan is None:
+                return paths[0], None, layer
+            return paths, confirm_plan(plan, paths, None, None, layer if single and pc.layer_kw(paths[0]) else None,
+                                       workers), layer
+        except UserError as e:
+            print(f"   {str(e)[0].upper() + str(e)[1:]}")
+
+
 def interactive(defaults):
     print("Harvest statistics workbook - answer the questions, Enter keeps the [default].\n")
     exts = pc.VECTOR_EXTS
-    boundary = pc.ask_text("1) Boundary layer (.shp / .gpkg / .geojson)", defaults.get("boundary"),
-                           pc._file_check(exts, "boundary layer"))
-    b_layer = pc.ask_layer(boundary, "boundary layer")
-    fields = layer_fields(boundary)
-    if not fields:
-        raise UserError(f"the boundary layer {boundary.name} has no attribute fields to group by")
-    print(f"   Fields of {boundary.name}:")
-    for line in field_list_lines(fields):
-        print(line)
-    levels = ask_levels(fields, defaults)
+    workers = pc.n_cpus()
+    boundary, plan, b_layer = ask_boundary(defaults, workers)
+    if plan is None:
+        fields = layer_fields(boundary)
+        if not fields:
+            raise UserError(f"the boundary layer {boundary.name} has no attribute fields to group by")
+        print(f"   Fields of {boundary.name}:")
+        for line in field_list_lines(fields):
+            print(line)
+        levels = ask_levels(fields, defaults)
+    else:
+        b_paths = boundary
+        b_layer = b_layer if len(b_paths) == 1 and pc.layer_kw(b_paths[0]) else None
+        levels = plan_levels(plan)
+        fields = []
 
     report = pc.ask_text("3) Harvest report layer of this date (.shp / .gpkg / .geojson)", defaults.get("report"),
                          pc._file_check(exts, "report layer"))
     r_layer = pc.ask_layer(report, "report layer")
+    if plan is not None and any(x["path"].resolve() == Path(report).resolve() for x in plan["levels"]):
+        print("   The report is one of the boundary files; it is left out of the boundary.")
+        keep = [x for x in plan_levels(plan) if Path(x["file"]).resolve() != Path(report).resolve()]
+        plan = confirm_plan(plan_boundary(b_paths, report, None, keep if len(keep) >= 2 else None, b_layer, workers,
+                                          ask_field=ask_source_field), b_paths, report, None, b_layer, workers)
+        levels = plan_levels(plan)
     rnames = [str(n) for n in pc.vector_info(report).get("fields", [])]
     pred = [n for n in rnames if n.casefold() == "predicted"]
     if len(pred) == 1:
@@ -2720,7 +3651,13 @@ def interactive(defaults):
             break
         previous, prev_meta = ans
         pf = [x["field"] for x in prev_meta["levels"]]
-        if pf != [lv["field"] for lv in levels]:
+        if plan is not None and pf != [x["level"] for x in plan["levels"]]:
+            print(f"   That workbook has the levels {', '.join(pf)}; the boundary files give "
+                  f"{', '.join(x['level'] for x in plan['levels'])}. The levels must stay the same for the whole "
+                  f"season.")
+            previous, prev_meta = None, None
+            continue
+        if plan is None and pf != [lv["field"] for lv in levels]:
             print(f"   That workbook has the levels {', '.join(pf)}; you chose "
                   f"{', '.join(lv['field'] for lv in levels)}. The levels must stay the same for the whole season.")
             names = [f[0] for f in fields]
@@ -2749,10 +3686,11 @@ def interactive(defaults):
     class_names = ask_class_names(report, class_field, previous, defaults.get("class_names") if edit else None,
                                   code_map)
 
-    rcrs = layer_crs(report) or layer_crs(boundary)
+    b_crs, b_bounds = plan_crs_bounds(plan) if plan is not None else (layer_crs(boundary), layer_bounds(boundary))
+    rcrs = layer_crs(report) or b_crs
     if not rcrs:
         raise SystemExit("Stopped: neither the report nor the boundary layer has a coordinate system (.prj missing).")
-    bounds = layer_bounds(report) or layer_bounds(boundary)
+    bounds = layer_bounds(report) or b_bounds
     if bounds is None:
         raise UserError("the report and the boundary layer have no features")
     crs = pyproj.CRS(rcrs)
@@ -2803,10 +3741,14 @@ def interactive(defaults):
     else:
         out = ask_out(report.parent, report.stem + "_stats", previous)
     print("\nYour answers:")
-    bl = f" (layer {b_layer})" if pc.layer_kw(boundary) else ""
+    bl = f" (layer {b_layer})" if b_layer and pc.layer_kw(b_paths[0] if plan is not None else boundary) else ""
     rl = f" (layer {r_layer})" if pc.layer_kw(report) else ""
-    print(f"  boundary    : {boundary}{bl}")
+    print(f"  boundary    : {paths_text(boundary)}{bl}")
     for i, lv in enumerate(levels, 1):
+        if plan is not None:
+            t = f" (column title '{lv['title']}')" if lv["title"] != plan["levels"][i - 1]["level"] else ""
+            print(f"  level {i}     : {plan['levels'][i - 1]['level']} from {Path(lv['file']).name}{t}")
+            continue
         t = f" (column title '{lv['title']}')" if lv["title"] != lv["field"] else ""
         print(f"  level {i}     : {lv['field']}{t}")
     print(f"  report      : {report}{rl}\n  class field : {class_field}\n  report date : {dmy(date)}")
@@ -2823,7 +3765,7 @@ def interactive(defaults):
         print("Cancelled.")
         return None
     if choice == "edit":
-        raise pc.EditAnswers(dict(edit=True, boundary=str(boundary), report=str(report), levels=levels,
+        raise pc.EditAnswers(dict(edit=True, boundary=paths_text(boundary), report=str(report), levels=levels,
                                   utm=crs_text(utm), unit=unit.key, class_field=class_field, date=date,
                                   previous=str(previous) if previous else None, class_names=class_names,
                                   out_edit=str(out), code_map=code_map))
@@ -3008,9 +3950,17 @@ def describe_last(last):
     print("Its answers are the defaults below; for the next report give its workbook as the previous one.\n")
 
 
-def _validate_cli(a, ap):
-    for name in ("boundary", "report"):
-        p = Path(pc.clean_path(getattr(a, name)))
+def _validate_cli(a, ap, b_paths):
+    single = len(b_paths) == 1 and not b_paths[0].is_dir()
+    if not single:
+        if a.boundary_layer:
+            ap.error("--boundary-layer works only with one boundary file")
+        for p in b_paths:
+            if not p.exists():
+                ap.error(f"--boundary: file or folder not found: {p}")
+            if p.is_file() and p.suffix.lower() not in pc.VECTOR_EXTS:
+                ap.error(f"--boundary: {p.name} is not a vector file. {pc.FORMAT_HINT}")
+    for name, p in ((("boundary", b_paths[0]),) if single else ()) + (("report", Path(pc.clean_path(a.report))),):
         if not p.is_file():
             ap.error(f"--{name}: file not found: {p}")
         if p.suffix.lower() not in pc.VECTOR_EXTS:
@@ -3031,9 +3981,11 @@ def split_list(text):
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--boundary", help="boundary layer (.shp, .gpkg, .geojson or .json)")
+    ap.add_argument("--boundary", nargs="+", help="boundary layer (.shp, .gpkg, .geojson or .json); or several files, "
+                    "one per level (e.g. region.shp district.shp); or a folder holding them")
     ap.add_argument("--boundary-layer", default=None, help="layer of the boundary file when it has several")
-    ap.add_argument("--levels", help="level fields from the largest unit inwards, comma separated: FIELD1,FIELD2")
+    ap.add_argument("--levels", help="level fields from the largest unit inwards, comma separated: FIELD1,FIELD2 "
+                    "(several boundary files: optional, one field per file; left out = found automatically)")
     ap.add_argument("--level-titles", default=None,
                     help="column titles of the levels, comma separated, in the same order (default: the field names)")
     ap.add_argument("--report", help="harvest report of this date (.shp, .gpkg, .geojson or .json)")
@@ -3071,7 +4023,10 @@ def main(argv=None):
             ans = next_report(last) if last else None
             if ans is None and last:
                 describe_last(last)
-                defaults = dict(boundary=pc._existing(last.get("boundary")), report=pc._existing(last.get("report")),
+                src = last.get("boundary_sources") or []
+                b_def = paths_text(src) if src and all(Path(x).exists() for x in src) else \
+                    pc._existing(last.get("boundary"))
+                defaults = dict(boundary=b_def, report=pc._existing(last.get("report")),
                                 levels=last.get("levels"), utm=last.get("utm"), unit=last.get("unit"),
                                 out=last.get("out"), class_field=last.get("class_field"),
                                 prev_out=last.get("previous"))
@@ -3093,12 +4048,14 @@ def main(argv=None):
         except EOFError:
             pass
         return
-    if not (a.boundary and a.levels and a.report):
-        ap.error("--boundary, --levels and --report are required (or run without arguments for questions)")
-    _validate_cli(a, ap)
+    if not (a.boundary and a.report):
+        ap.error("--boundary and --report are required (or run without arguments for questions)")
+    b_paths = as_paths(a.boundary)
+    multi = len(b_paths) > 1 or any(p.is_dir() for p in b_paths)
+    _validate_cli(a, ap, b_paths)
     fields = split_list(a.levels)
     titles = split_list(a.level_titles) if a.level_titles is not None else []
-    if a.level_titles is not None and len(titles) != len(fields):
+    if fields and a.level_titles is not None and len(titles) != len(fields):
         ap.error(f"--level-titles has {len(titles)} titles for {len(fields)} levels; give one title per level")
     report = Path(pc.clean_path(a.report))
     if a.date:
@@ -3124,19 +4081,20 @@ def main(argv=None):
             meta, _, _ = read_previous(Path(pc.clean_path(a.previous)))
             unit = unit if unit is not None else meta["unit"]
             utm = utm if utm is not None else meta["crs"]
-            if not titles:
+            if not titles and fields and not multi:
                 old = {x["field"]: x.get("title") for x in meta["levels"]}
                 titles = [old.get(f) or f for f in fields]
         if unit is not None:
             unit = pc.cli_unit(unit, ap)
+        level_titles = titles if titles and not fields else None
         if not titles:
             titles = fields
         levels = [{"field": f, "title": t or f} for f, t in zip(fields, titles)]
-        res = run(Path(pc.clean_path(a.boundary)), levels, report, d.isoformat(), out,
+        res = run(b_paths if multi else b_paths[0], levels, report, d.isoformat(), out,
                   Path(pc.clean_path(a.previous)) if a.previous else None, utm, unit, a.class_field,
                   a.allow_non_utm, not a.no_pivot, a.boundary_layer, a.report_layer, a.workers,
                   parse_class_names(a.class_names), make_code_map(a.harvested_code, a.remaining_code),
-                  a.report_kind, None, a.empty_units)
+                  a.report_kind, None, a.empty_units, level_titles=level_titles)
         if res and not res["check_ok"]:
             sys.exit(3)
     except UserError as e:

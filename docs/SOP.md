@@ -212,7 +212,7 @@ python harvest_stats_excel.py
 
 | Question as printed | What you type | Enter gives |
 |---|---|---|
-| `1) Boundary layer (.shp / .gpkg / .geojson):` | your boundary file | the last one |
+| `1) Boundary layer (.shp / .gpkg / .geojson; several files, one per level, or a folder also work):` | your boundary file; or one file per level separated by `;` (drag-and-drop works); or the folder that holds them | the last one |
 | (the tool lists the fields: `1) name_2 (8 values, e.g. ..., ...)`) | - | - |
 | `2) How many levels do you want statistics for? [1]:` | e.g. `2` | 1 |
 | `   Field for level 1 (the largest areas):` | a list number or a field name | the last one |
@@ -227,6 +227,31 @@ python harvest_stats_excel.py
 | `6) Projection ...` and `Unit for areas:` | as in Tools 1 and 2 | the previous workbook's (must stay the same) |
 | `7) Output folder [...]:` / `   Output name (saved as .xlsx) [...]:` | a folder / a name | report folder / report name + `_stats` |
 | `Start? [Y = start, e = edit the answers, c = cancel]:` | `e` (or `n`) = all the questions again, your answers as the defaults; `c` = cancel | start |
+
+**One file per level (no join in QGIS needed).** If your levels are separate files (e.g. region 1 polygon,
+province 7, district 57, subdistrict 326), give all of them at question 1, or their folder. The tool does not ask
+how many levels or which field; it shows one summary:
+
+```
+   Levels found: Region (1 polygon) > Province (7) > District (57) > Subdistrict (326)
+   Files used: region.shp (field Region); province.shp (field Province); ...
+   Skipped: report_2026-01-12.shp (the harvest report)
+   Every unit lies inside one bigger unit.
+   Is this right? [Y = yes, e = change]:
+```
+
+| Line | Meaning |
+|---|---|
+| `Levels found` | largest level first (the file with the fewest polygons), with the number of polygons |
+| `Files used` | the file of each level and the field that holds the names |
+| `Skipped` | files in the folder that are not a boundary, and why |
+| `Every unit lies inside one bigger unit.` | all good. Otherwise it counts the units that cross two bigger units, or have none (`(no value)`) |
+
+Check the order and the fields. Enter = go on. `e` = change: type the order of the files by their numbers, largest
+first (leave a number out to leave that file out), then the field of each file and the column titles.
+If a file has several name-like fields, the tool asks once: `Field with the unit names in <file>`.
+The joined layer is saved next to the workbook as `<output name>_boundary_levels.gpkg`; open it in QGIS to check,
+and the next report uses it without questions.
 
 Next report: run Tool 3 again with the new report and give the workbook of the report before at question 5.
 The new workbook holds all reports so far. Keep the same boundary fields, unit and projection all season.
@@ -257,7 +282,13 @@ Messages:
 | `WARNING: ... row(s) ... no crop in this report` / `... new in this report` | a unit disappeared or is new | check the boundary and report |
 | `NOTE: boundary polygons overlap each other ...` | overlapping units; crop is counted once | fix the boundary if it matters |
 | `NOTE: ... of crop lie outside every boundary polygon ...` | crop outside the units, row `(outside the boundary)` | check the boundary |
-| `ERROR: the boundary layer does not hold the levels together ...` | separate boundary layers (one per level) were stacked into one file, so each polygon has only one name | make one layer of the smallest units where every polygon has the names of all its levels (QGIS: Join attributes by location) |
+| `NOTE: boundary: ... holds 2 layers stacked one under the other ...` | the levels were put into one file under each other; the tool split and joined them | nothing; check the summary |
+| `ERROR: the boundary layer does not hold the levels together ...` | stacked layers where some polygons have no name at all, so they cannot be split | fill the empty names, or give one file per level |
+| `NOTE: boundary: left out ... (why)` | a file in the folder is not a boundary (the report, no polygons, ...) | nothing, if that is right |
+| `NOTE: boundary: 3 ... units of 326 lie in two or more ... units` | these small units cross the edge of a bigger unit; each takes the bigger unit that holds most of it | check them in the `_boundary_levels.gpkg` if it matters |
+| `NOTE: boundary: 1 ... unit lie in no ... unit; shown as '(no value)'` | a small unit outside every bigger unit | check the files are of the same area |
+| `ERROR: the boundary files do not belong together ...` | the files cover different places, or more than 10 % of the small units lie outside a bigger level | give files of the same area, with their real coordinate system |
+| `ERROR: cannot tell which field holds the unit names in ...` | flag mode: a file has several possible name fields | add `--levels`, one field per file |
 | `NOTE: this report is INCREMENTAL ...` | the report covers only the cane that was remaining before; the earlier harvest is carried over | nothing, if that is how the report was made |
 | `ERROR: cannot tell whether this report is cumulative or incremental ...` | its area is neither the whole crop nor the remaining cane | check the report and L1; or run with `--report-kind` |
 | `ERROR: the previous workbook already contains the report of ...` | this date is in it already | give the workbook of the report before |
@@ -271,5 +302,10 @@ Result block: `Area check` must say `OK` (the table holds the whole report). `Ro
 Flag mode:
 ```
 python harvest_stats_excel.py --boundary D:\data\units.shp --levels name_2,name --level-titles "Area,Unit" --report C:\work\report2.shp --previous C:\work\report1_stats.xlsx
+```
+One file per level, or their folder (no `--levels` needed):
+```
+python harvest_stats_excel.py --boundary D:\data\region.shp D:\data\province.shp D:\data\district.shp --report C:\work\report1.shp --unit rai
+python harvest_stats_excel.py --boundary D:\data\levels --report C:\work\report1.shp
 ```
 `--no-pivot` leaves the pivot table out (if Excel refuses it).
