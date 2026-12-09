@@ -1299,3 +1299,28 @@ def test_two_layers_of_one_file_are_refused(tmp_path):
     with pytest.raises(hs.UserError, match="is given twice"):
         hs.run(f, [{"field": "region", "title": "region"}], f, "2026-01-10", tmp_path / "x.xlsx",
                boundary_layer="units", report_layer="report", utm="EPSG:32631")
+
+
+
+def test_stacked_boundary_layers_are_refused(tmp_path):
+    """Separate layers (one per level) stacked into one file: every polygon has one level value, the rest empty.
+    The tool says so instead of writing a table full of '(no value)'."""
+    import geopandas as gpd
+    stacked = gpd.GeoDataFrame({"region": ["North", "South", None, None, None, None],
+                                "block": [None, None, "A", "B", "C", "D"]},
+                               geometry=[B(0, 0, 2000, 1000), B(0, 1000, 2000, 2000), B(0, 0, 1000, 1000),
+                                         B(1000, 0, 2000, 1000), B(0, 1000, 1000, 2000), B(1000, 1000, 2000, 2000)],
+                               crs="EPSG:32631")
+    bp = tmp_path / "stacked.gpkg"
+    stacked.to_file(bp, driver="GPKG")
+    crops = crop_squares()
+    rp = report(tmp_path / "r.gpkg", crops, harvest_classes(crops, step_rule(700)))
+    with pytest.raises(pc.UserError, match="does not hold the levels together"):
+        run(tmp_path, bp, ["region", "block"], rp, "2026-01-10", "s.xlsx")
+    # one level of such a file is still usable on its own, and a few missing values only give a NOTE
+    part = stacked.iloc[2:].copy()
+    part["region"] = ["North", "North", "South", None]
+    bp2 = tmp_path / "part.gpkg"
+    part.to_file(bp2, driver="GPKG")
+    res, txt, out = run(tmp_path, bp2, ["region", "block"], rp, "2026-01-10", "p.xlsx")
+    assert res["check_ok"] and "some polygons have no value in a level field (region: 1 of 4)" in txt

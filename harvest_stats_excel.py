@@ -355,6 +355,25 @@ def boundary_units(path, fields, area_crs, workers=1, notes=None, assume_crs=Non
             merged.setdefault(known, set()).add(v)
         return known
     keys = [tuple(one(c[i]) for c in cols) for i in range(n)]
+    if len(fields) >= 2 and n >= 2:
+        filled = [sum(v is not None for v in k) for k in keys]
+        used = [f for j, f in enumerate(fields) if any(k[j] is not None for k in keys)]
+        if max(filled) <= 1 and len(used) >= 2:
+            raise UserError(
+                f"the boundary layer does not hold the levels together: every polygon has a value in only one of "
+                f"the level fields ({', '.join(fields)}) and the others are empty. This is what you get when separate "
+                f"boundary layers (one per level) are stacked into one file. The tool needs ONE layer of the "
+                f"smallest units in which every polygon carries the names of all its levels (for example each "
+                f"{fields[-1]} polygon with its {' and '.join(fields[:-1])}). Make it with a spatial join (QGIS: "
+                f"'Join attributes by location', or 'Intersection' of the layers) and run again.")
+        empty = {f: sum(k[j] is None for k in keys) for j, f in enumerate(fields)}
+        empty = {f: c for f, c in empty.items() if c}
+        if empty and notes is not None:
+            note = ("boundary: some polygons have no value in a level field (" +
+                    ", ".join(f"{f}: {c:,} of {n:,}" for f, c in empty.items()) +
+                    f"); they are shown as '{NO_VALUE}'. Check the boundary layer if this is not meant.")
+            print(f"NOTE: {note}")
+            notes.append(note)
     twins = {k: v for k, v in merged.items() if len({x.strip() for x in v} | {k}) > 1}
     if twins and notes is not None:
         k = sorted(twins, key=str)[0]

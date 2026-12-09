@@ -257,6 +257,7 @@ Messages:
 | `WARNING: ... row(s) ... no crop in this report` / `... new in this report` | a unit disappeared or is new | check the boundary and report |
 | `NOTE: boundary polygons overlap each other ...` | overlapping units; crop is counted once | fix the boundary if it matters |
 | `NOTE: ... of crop lie outside every boundary polygon ...` | crop outside the units, row `(outside the boundary)` | check the boundary |
+| `ERROR: the boundary layer does not hold the levels together ...` | separate boundary layers (one per level) were stacked into one file, so each polygon has only one name | make one layer of the smallest units where every polygon has the names of all its levels (QGIS: Join attributes by location) |
 | `NOTE: this report is INCREMENTAL ...` | the report covers only the cane that was remaining before; the earlier harvest is carried over | nothing, if that is how the report was made |
 | `ERROR: cannot tell whether this report is cumulative or incremental ...` | its area is neither the whole crop nor the remaining cane | check the report and L1; or run with `--report-kind` |
 | `ERROR: the previous workbook already contains the report of ...` | this date is in it already | give the workbook of the report before |
