@@ -244,7 +244,9 @@ Questions (Enter keeps the value in [brackets]):
 Start? [Y = start, e = edit the answers, c = cancel]:
 ```
 
-- Levels are the fields you choose, largest unit first. Each distinct combination of their values is one row.
+- A level is a column whose values make the rows, e.g. province, then district (most workbooks have 1 to 4; more
+  than 6 is asked again). Levels are the fields you choose, largest unit first. Each distinct combination of their
+  values is one row.
   The field name is used in headers, sheet names and charts; a column title replaces it (Enter keeps the name).
 - The class field is `predicted`; without it the tool lists the fields and asks.
 - The date comes from the file name (YYYY-MM-DD) when it has one.
@@ -323,12 +325,35 @@ can match every field with their own database through the original field id.
 
 - Question mode: question `5b)` (Enter = none). Flag mode: `--fields survey.shp` (`--fields-layer NAME` for a
   GeoPackage with several layers).
+- **A field-wise workbook only (no administrative units):** give the field survey itself at question 1. When the
+  layer looks like a field survey (200 polygons or more, median polygon under 0.5 km2) and its field id is found, no
+  level questions are asked:
+
+  ```
+     This layer looks like a field survey (1,250 fields, id: mill_name + field_id).
+     Make the field-wise workbook, one row per field? [Y/n]:
+  ```
+
+  Enter = the levels are the id column(s) and the same file makes the `Field data` sheet (question 5b is skipped;
+  only the carried columns are shown, Enter keeps them). `n` = the usual level questions. Flag mode:
+  `--boundary survey.shp --fields survey.shp` without `--levels` does the same.
 - The field survey may be the boundary file itself, or another layer (the usual case: boundary = administrative
   units, fields = the survey). With another layer, each field also gets the boundary unit that holds the largest
   share of its area (`(no value)` when it lies outside every unit).
-- Field id column: found without asking when it is clear (a column named like an id, e.g. `field_id`, or `name`,
-  that is filled for most polygons and has many different values; columns holding the same values count as one).
-  Otherwise question mode asks once; flag mode stops and asks for `--field-id COLUMN`.
+- Field id: found without asking when it is clear (a column named like an id, e.g. `field_id`, or `name`, that is
+  filled for most polygons and has many different values; columns holding the same values count as one; numbers
+  with decimals, such as areas, are never the id).
+- The id must really tell the fields apart. An id drawn as several polygons is fine when they are one field: close
+  together (within 200 m) and with the same attributes. It is doubtful when its polygons differ in a text or
+  whole-number column, or lie more than 200 m apart. A column fails when at least 5 ids and more than 20 % of the
+  ids drawn as several polygons are doubtful (typical case: `field_id` starts again at 1 in each mill).
+- Then the tool looks for two columns that together tell the fields apart: the id column plus a group column with
+  few values (mill, group, zone). The pair that gives the most rows wins (best: every polygon its own row), then the
+  group column with the fewest values. The sheet then has both columns (original headers), e.g. `mill_name` and
+  `field_id`. Flags: `--field-id COLUMN` or `--field-id GROUP_COLUMN,ID_COLUMN`.
+- When neither a column nor a pair works, question mode asks once (a column, two columns, or `0` = each polygon is
+  one field, numbered in file order); flag mode stops and names `--field-id`.
+- A given id that fails the rule is used as given, with a WARNING (`... probably does not identify the fields ...`).
 - Columns carried: every column that has values, in file order, without the id column, GIS leftovers (`layer`,
   `path`, `Shape_Leng`, `Shape_Area`, `OBJECTID`, ...) and columns that only repeat the id. Question mode shows the
   list once: Enter keeps it, or type the names to leave out. Flags: `--field-columns a,b,c` gives the exact list.
@@ -342,7 +367,7 @@ can match every field with their own database through the original field id.
   `--fields`). A changed file gives a WARNING; fields are matched by their id (a new id gets zeros for the earlier
   reports, a gone id keeps its row with the status `Not in the field survey` and no dates). Ids are matched the
   same way when they are written as a number in one report and as text in the next, or in another letter case.
-  The id column must stay the same all season.
+  The id column (or the pair) must stay the same all season.
 - Started in the middle of a season (the previous workbook has no field data): the sheet starts with this report,
   with a WARNING and a note in the sheet. Start and completion dates are then found from that report on. If that
   report is incremental the tool stops: the earlier harvest cannot be given to the fields (make the workbooks again
@@ -352,7 +377,7 @@ Columns of `Field data`, in this order:
 
 | Column | Meaning |
 |---|---|
-| the id column | the field id, as in the survey |
+| the id column (or the two id columns) | the field id, as in the survey |
 | the carried columns | zone, variety, cane type, planting date, ... (dates are real Excel dates) |
 | one column per level | only when the boundary is another layer: the unit holding most of the field |
 | Survey Area | area of the field's polygons (overlaps once) |

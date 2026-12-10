@@ -20,8 +20,10 @@ Inputs
              very hidden sheet, so old reports are never recomputed.
   FIELDS   : the field survey layer (optional). The workbook then has one more sheet, 'Field data': one row per
              field id with the field's attributes, its areas per report, a harvest status and the dates the
-             harvest started and was completed. The id column and the columns are found (or given); a later
-             report of the season uses the layer stored in the previous workbook.
+             harvest started and was completed. The id column and the columns are found (or given); an id that
+             starts again in each mill or group is found as two columns (find_field_id); a later report of the
+             season uses the layer stored in the previous workbook. The survey may also be the boundary: then
+             the levels are its id (question mode offers this for a layer that looks like a field survey).
 Steps
   1. Both layers are read (dirty shapes are repaired, NOTE lines say what was done) and projected to the
      chosen projected CRS (default: UTM zone of the report). Boundary polygons that overlap: the first
@@ -41,7 +43,8 @@ Run without arguments (or with --ask) for questions; every answer is also a flag
         [--level-titles "Title 1,Title 2"] [--date 2026-01-12] [--previous last_stats.xlsx]
         [--class-field predicted] [--unit acres|hectares|rai|m2|km2] [--utm 47N | EPSG:32647]
         [--allow-non-utm] [--out stats.xlsx] [--no-pivot] [--boundary-layer NAME] [--report-layer NAME]
-        [--fields survey.shp] [--fields-layer NAME] [--field-id COLUMN] [--field-columns a,b,c]
+        [--fields survey.shp] [--fields-layer NAME] [--field-id COLUMN | GROUP,ID] [--field-columns a,b,c]
+    python harvest_stats_excel.py --boundary survey.shp --fields survey.shp --report report.shp
 """
 import argparse
 import copy
@@ -1286,19 +1289,201 @@ def field_columns_info(src):
     return out
 
 
+POLY_ID = "(polygon number)"            # the field id 'each polygon is one field': 1, 2, 3 ... in file order
+ID_GAP_M = 200.0                        # polygons of one id farther apart than this are not one field
+ID_BAD_SHARE = 0.20                     # an id column fails when more than this share of its multi-polygon ids ...
+ID_BAD_MIN = 5                          # ... (and at least this many ids) look like different fields
+GROUP_MAX = 100                         # a group column of a two-column id: 2 to 100 different values
+
+
+def id_list(v):
+    """The field id as a list of column names: 'field_id' -> ['field_id']; 'mill,field_id' or a list -> both."""
+    if v is None or v == "":
+        return []
+    if isinstance(v, (list, tuple)):
+        return [str(x) for x in v]
+    v = str(v)
+    if v == POLY_ID:
+        return [v]
+    return [x.strip() for x in v.split(",") if x.strip()]
+
+
+def id_value(cols):
+    """The id as stored and passed on: the column name for one column (as before), a list for two."""
+    cols = id_list(cols)
+    return cols[0] if len(cols) == 1 else list(cols)
+
+
+def id_text(cols):
+    """'field_id' or 'mill + field_id' (for messages)."""
+    return " + ".join(id_list(cols))
+
+
+def id_shown(key):
+    """A field key as text: '12' or 'M1 | 12'."""
+    return " | ".join(str(shown(v)) for v in key)
+
+
+def _id_col(src, f):
+    """The values of an id column; POLY_ID gives 1, 2, 3 ... in file order."""
+    if f == POLY_ID:
+        return np.arange(1, src["n"] + 1, dtype=np.int64)
+    return src["cols"][f]
+
+
+def _id_texts(src, f):
+    if f == POLY_ID:
+        return [str(i) for i in range(1, src["n"] + 1)]
+    return _col_texts(src, f)
+
+
+def _has_fractions(src, f):
+    """True for a number column with decimals (an area or a length of each polygon, not an id or a group)."""
+    if not str(src.get("dtypes", {}).get(f, "")).startswith("float"):
+        return False
+    a = np.asarray(src["cols"][f], dtype=float)
+    a = a[~np.isnan(a)]
+    return bool(len(a)) and bool((a != np.round(a)).any())
+
+
+def _metric_geoms(src):
+    """The polygons of a layer in metres (the UTM zone of the data), computed once; None without geometry or
+    coordinate system."""
+    if "_gm" not in src:
+        gm = None
+        if src.get("wkb") is not None and src.get("crs") and src["n"]:
+            try:
+                g, _ = pc.from_wkb_safe(src["wkb"])
+                ok = ~shapely.is_missing(g)
+                if ok.any():
+                    crs = pc.resolve_area_crs(None, src["crs"], tuple(shapely.total_bounds(g[ok])), warn=False)
+                    if pyproj.CRS(src["crs"]) != crs:
+                        g = g.copy()
+                        g[ok] = pc.project_geoms(g[ok], src["crs"], crs, pc.n_cpus())
+                    gm = g
+            except Exception:
+                gm = None
+        src["_gm"] = gm
+    return src["_gm"]
+
+
+def id_check(src, cols):
+    """How well the column(s) `cols` tell the fields of a survey layer apart.
+    Rule: an id drawn as several polygons is DOUBTFUL when its polygons differ in a descriptive column (a text or
+    whole-number column other than the id; numbers with decimals such as areas differ from polygon to polygon and
+    are not compared) or when one of its polygons lies more than ID_GAP_M from every other polygon of the id.
+    The id does not identify the fields when at least ID_BAD_MIN ids and more than ID_BAD_SHARE of the ids drawn
+    as several polygons are doubtful. Returns {'ids', 'multi', 'doubtful', 'ok'} (polygons without a value in an
+    id column are not counted)."""
+    key = tuple(cols)
+    cache = src.setdefault("_idcheck", {})
+    if key in cache:
+        return cache[key]
+    n = src["n"]
+    texts = [_id_texts(src, c) for c in cols]
+    group = {}
+    gid = np.full(n, -1, dtype=np.int64)
+    for i in range(n):
+        k = tuple(" ".join(t[i].split()).casefold() for t in texts)
+        if all(k):
+            gid[i] = group.setdefault(k, len(group))
+    n_ids = len(group)
+    count = np.bincount(gid[gid >= 0], minlength=n_ids)
+    multi = count > 1
+    bad = np.zeros(n_ids, dtype=bool)
+    if multi.any():
+        rows = np.flatnonzero((gid >= 0) & multi[np.maximum(gid, 0)])
+        info = field_columns_info(src)
+        for f in src["fields"]:
+            if f in cols or f.casefold() in GIS_LEFTOVERS or not info[f][0] or _has_fractions(src, f):
+                continue
+            ft = _col_texts(src, f)
+            if any(ft == t for t in texts):
+                continue
+            code = {}
+            c = np.array([code.setdefault(ft[i], len(code)) for i in rows], dtype=np.int64)
+            pair = np.unique(gid[rows] * (len(code) + 1) + c)
+            bad |= np.bincount(pair // (len(code) + 1), minlength=n_ids) > 1
+        gm = _metric_geoms(src)
+        if gm is not None:
+            todo = multi & ~bad
+            by = {}
+            for i in rows:
+                if todo[gid[i]]:
+                    by.setdefault(gid[i], []).append(i)
+            for g_, members in by.items():
+                geoms = gm[members]
+                if shapely.is_missing(geoms).any():
+                    continue
+                for k in range(len(members)):
+                    rest = shapely.union_all(np.delete(geoms, k))
+                    if shapely.distance(geoms[k], rest) > ID_GAP_M:
+                        bad[g_] = True
+                        break
+    n_multi, n_bad = int(multi.sum()), int((bad & multi).sum())
+    out = {"ids": n_ids, "multi": n_multi, "doubtful": n_bad,
+           "ok": not (n_bad >= ID_BAD_MIN and n_bad > ID_BAD_SHARE * n_multi)}
+    cache[key] = out
+    return out
+
+
+def pick_id_pair(src):
+    """Two columns that together identify the fields, when no single column does: an id-like column (named like
+    an id or 'name', else any column with values for half the polygons) and a group column (2 to GROUP_MAX
+    different values, filled in every polygon, e.g. a mill, group or zone). Of the pairs that pass id_check, the
+    one with the most rows is taken (every polygon its own row is best), then the group column with the fewest
+    values, then the column order. Returns (group column, id column) or None."""
+    n = src["n"]
+    if not n:
+        return None
+    info = field_columns_info(src)
+    usable = [f for f in src["fields"] if f.casefold() not in GIS_LEFTOVERS and not _has_fractions(src, f)]
+    named = [f for f in usable if ("id" in _name_words(f) or f.strip().casefold() == "name")
+             and info[f][0] >= 0.8 * n and info[f][1] > 1]
+    ids = named or [f for f in usable if info[f][0] >= 0.8 * n and info[f][1] >= 0.5 * n]
+    groups = [f for f in usable if info[f][0] == n and 2 <= info[f][1] <= GROUP_MAX]
+    best = None
+    for a in ids:
+        for b in groups:
+            if b == a or _col_texts(src, a) == _col_texts(src, b):
+                continue
+            chk = id_check(src, [b, a])
+            if not chk["ok"]:
+                continue
+            rank = (-chk["ids"], info[b][1], src["fields"].index(a), src["fields"].index(b))
+            if best is None or rank < best[0]:
+                best = (rank, (b, a))
+    return best[1] if best else None
+
+
+def find_field_id(src):
+    """The field id of a survey layer: ([column] or [group column, id column], candidates). None when it is not
+    clear: candidates then lists the single columns that could all be it (empty when none and no pair does)."""
+    got, cand = pick_field_id(src)
+    if got is not None:
+        return [got], cand
+    if cand:
+        return None, cand
+    pair = pick_id_pair(src)
+    return (list(pair) if pair else None), []
+
+
 def pick_field_id(src):
     """The column that holds the field id, when it is clear: (column or None, candidates).
     Candidates are columns named like an id (a word 'id' in the name, e.g. field_id) or 'name', filled in at least
     80 % of the polygons and with at least as many different values as half the polygons. Candidates holding the
     same values count as one (an id-named one is taken first, then the first in file order). Without such a column:
-    the only column whose values are all filled and all different."""
+    the only column whose values are all filled and all different. Numbers with decimals (areas) are never the
+    id, and a column that fails id_check (e.g. an id that starts again at 1 in each mill) is not a candidate."""
     n = src["n"]
     info = field_columns_info(src)
     named = [f for f in src["fields"] if f.casefold() not in GIS_LEFTOVERS
-             and ("id" in _name_words(f) or f.strip().casefold() == "name")]
+             and ("id" in _name_words(f) or f.strip().casefold() == "name") and not _has_fractions(src, f)]
     cand = [f for f in named if n and info[f][0] >= 0.8 * n and info[f][1] >= 0.5 * n]
+    cand = [f for f in cand if id_check(src, [f])["ok"]]
     if not cand:
-        cand = [f for f in src["fields"] if f.casefold() not in GIS_LEFTOVERS and n and info[f] == (n, n)]
+        cand = [f for f in src["fields"] if f.casefold() not in GIS_LEFTOVERS and n and info[f] == (n, n)
+                and not _has_fractions(src, f)]
     groups = {}
     for f in cand:
         groups.setdefault(tuple(_col_texts(src, f)), []).append(f)
@@ -1311,41 +1496,55 @@ def pick_field_id(src):
 
 def default_field_columns(src, id_col):
     """The attribute columns carried into the sheet by default: every column with at least one value, in file
-    order, without the id column, GIS leftovers and columns that hold exactly the values of the id column.
+    order, without the id column(s), GIS leftovers and columns that hold exactly the values of an id column.
     Returns (columns, {reason: [columns left out]})."""
     info = field_columns_info(src)
-    idt = _col_texts(src, id_col) if id_col in src["cols"] else None
+    ids = id_list(id_col)
+    idts = [_col_texts(src, c) for c in ids if c in src["cols"]]
     cols, out = [], {"empty": [], "made by GIS programs": [], "the same as the id": []}
     for f in src["fields"]:
-        if f == id_col:
+        if f in ids:
             continue
         if not info[f][0]:
             out["empty"].append(f)
         elif f.casefold() in GIS_LEFTOVERS:
             out["made by GIS programs"].append(f)
-        elif idt is not None and _col_texts(src, f) == idt:
+        elif any(_col_texts(src, f) == t for t in idts):
             out["the same as the id"].append(f)
         else:
             cols.append(f)
     return cols, {k: v for k, v in out.items() if v}
 
 
+def _one_column(src, g, name):
+    if g in src["fields"] or g == POLY_ID:
+        return g
+    low = [f for f in src["fields"] if f.casefold() == str(g).casefold()]
+    if len(low) == 1:
+        return low[0]
+    raise UserError(f"the field survey layer {name} has no column '{g}'; its columns: "
+                    + (", ".join(src["fields"]) or "none"))
+
+
 def resolve_field_id(src, given, name):
-    """The id column: the one given (any case), else the one found by pick_field_id; UserError when unclear."""
+    """The id column(s) as a list: the one or two given (any case; 'col' or 'colA,colB'), else the ones found by
+    find_field_id; UserError when unclear."""
     if given:
-        if given in src["fields"]:
-            return given
-        low = [f for f in src["fields"] if f.casefold() == str(given).casefold()]
-        if len(low) == 1:
-            return low[0]
-        raise UserError(f"the field survey layer {name} has no column '{given}'; its columns: "
-                        + (", ".join(src["fields"]) or "none"))
-    got, cand = pick_field_id(src)
+        if isinstance(given, str) and (given in src["fields"] or given == POLY_ID):
+            return [given]
+        cols = [_one_column(src, g, name) for g in id_list(given)]
+        if len(cols) > 2 or len(set(cols)) != len(cols):
+            raise UserError(f"--field-id takes one column or two different columns (GROUP,ID); it got "
+                            f"{', '.join(cols)}")
+        return cols
+    got, cand = find_field_id(src)
     if got is None:
         why = (f"several columns could be the field id ({', '.join(cand)})" if cand else
-               "no column is clearly the field id (named like an id and different for every field)")
+               "no column and no pair of columns is clearly the field id (named like an id and different for "
+               "every field; an id that starts again in each mill or group needs the group column too)")
         raise UserError(f"cannot tell which column of the field survey layer {name} holds the field id: {why}. "
-                        f"Give it with --field-id COLUMN (its columns: {', '.join(src['fields']) or 'none'}).")
+                        f"Give it with --field-id COLUMN, or --field-id GROUP_COLUMN,ID_COLUMN when the id starts "
+                        f"again in each group (its columns: {', '.join(src['fields']) or 'none'}).")
     return got
 
 
@@ -1353,6 +1552,7 @@ def resolve_field_columns(src, given, id_col, name):
     """The columns carried into the sheet: the list given (names in any case), else the default list."""
     if given is None:
         return default_field_columns(src, id_col)[0]
+    ids = id_list(id_col)
     out = []
     for g in given:
         g = str(g).strip()
@@ -1362,7 +1562,7 @@ def resolve_field_columns(src, given, id_col, name):
         if len(hit) != 1:
             raise UserError(f"the field survey layer {name} has no column '{g}'; its columns: "
                             + ", ".join(src["fields"]))
-        if hit[0] != id_col and hit[0] not in out:
+        if hit[0] not in ids and hit[0] not in out:
             out.append(hit[0])
     return out
 
@@ -1390,17 +1590,27 @@ def attr_value(v, is_date):
     return clean_text(v) if isinstance(v, str) else v
 
 
+_FIELD_MEMO = {}          # the last field survey layer read: {'key', 'src'} (it may be read for the levels too)
+
+
 def read_field_layer(path, layer=None):
     """The field survey layer, read once (geometry and every column); a date that does not exist does not stop
     the read (the date columns are then read as text)."""
-    return _read_layer(path, layer, True, "field survey", dates_as_text=True)
+    sig = file_sig(path)
+    key = (str(Path(path).resolve()), layer, sig.get("size"), sig.get("mtime"))
+    if _FIELD_MEMO.get("key") != key:
+        _FIELD_MEMO.clear()
+        _FIELD_MEMO.update(key=key, src=_read_layer(path, layer, True, "field survey", dates_as_text=True))
+    return _FIELD_MEMO["src"]
 
 
 def prepare_fields(src, id_col, columns, area_crs, workers=1, notes=None, assume_crs=None):
-    """The fields ready for the assignment of the crop: one unit per field id.
-    Returns {'ids' (a tuple (id,) per field), 'parts', 'punit' (field of each part), 'survey' (m2 per field, every
-    overlap counted once), 'attrs' (the carried values of each field, from its largest polygon), 'columns',
-    'id_col', 'n', 'multi', 'multi_diff', 'no_id', 'overlap' (m2)}."""
+    """The fields ready for the assignment of the crop: one unit per field id (id_col: one or two columns).
+    Returns {'ids' (a tuple of the id values per field), 'parts', 'punit' (field of each part), 'survey' (m2 per
+    field, every overlap counted once), 'attrs' (the carried values of each field, from its largest polygon),
+    'columns', 'id_cols', 'id_col' (text), 'n', 'multi', 'multi_diff', 'no_id', 'overlap' (m2), 'check'
+    (id_check)}."""
+    id_cols = id_list(id_col)
     name = src.get("name") or "field survey"
     g, bad = pc.from_wkb_safe(src["wkb"])
     lcrs = src["crs"] or assume_crs
@@ -1418,7 +1628,7 @@ def prepare_fields(src, id_col, columns, area_crs, workers=1, notes=None, assume
         print(f"NOTE: {note}")
         notes.append(note)
     n = src["n"]
-    keys, merged = row_keys([np.asarray(src["cols"][id_col], dtype=object)], n)
+    keys, merged = row_keys([np.asarray(_id_col(src, c), dtype=object) for c in id_cols], n)
     twin_note(merged, notes, "field survey", "field id", "field")
     uniq = {}
     unit_of_row = np.array([uniq.setdefault(k, len(uniq)) for k in keys], dtype=np.int64)
@@ -1449,16 +1659,27 @@ def prepare_fields(src, id_col, columns, area_crs, workers=1, notes=None, assume
             c = np.array([code.setdefault(t, len(code)) for t in texts], dtype=np.int64)
             pair = np.unique(unit_of_row[rows] * (len(code) + 1) + c)
             differ |= np.bincount(pair // (len(code) + 1), minlength=n_ids) > 1
-    no_id = int(sum(1 for k in keys if k[0] is None))
+    no_id = int(sum(1 for k in keys if any(v is None for v in k)))
     return {"ids": ids, "parts": parts, "punit": punit, "survey": survey,
             "attrs": [list(r) for r in zip(*attrs)] if attrs else [[] for _ in ids], "columns": list(columns),
-            "id_col": id_col, "n": n, "multi": int(multi.sum()), "multi_polygons": int(count[multi].sum()),
+            "id_cols": id_cols, "id_col": id_text(id_cols), "n": n, "check": id_check(src, id_cols),
+            "multi": int(multi.sum()), "multi_polygons": int(count[multi].sum()),
             "multi_diff": int((differ & multi).sum()), "no_id": no_id, "overlap": overlap, "crs": lcrs}
 
 
-def field_notes(fl, unit, notes):
-    """The NOTE lines on the field survey: fields drawn as several polygons, polygons without id, overlaps."""
+def field_notes(fl, unit, notes, warns=None):
+    """The NOTE lines on the field survey: fields drawn as several polygons, polygons without id, overlaps; a
+    WARNING when the id does not identify the fields (id_check)."""
     out = []
+    chk = fl.get("check") or {}
+    if warns is not None and chk and not chk["ok"]:
+        many = "columns" if len(fl["id_cols"]) > 1 else "column"
+        warn(warns, f"field survey: the id {many} {fl['id_col']} probably do{'' if many == 'columns' else 'es'} not "
+                    f"identify the fields: {chk['doubtful']:,} of the {chk['multi']:,} ids drawn as several polygons "
+                    f"look like different fields (their polygons have different attribute values or lie more than "
+                    f"{ID_GAP_M:.0f} m apart), and each of them is ONE row of the sheet. Give the column that "
+                    f"identifies a field with --field-id COLUMN, or two columns with --field-id GROUP_COLUMN,ID_COLUMN "
+                    f"when the id starts again in each mill or group.")
     if fl["multi"]:
         out.append(f"field survey: {pc.plural(fl['multi'], 'field id')} {'is' if fl['multi'] == 1 else 'are'} drawn "
                    f"as several polygons ({fl['multi_polygons']:,} polygons); each id is one row (areas summed, "
@@ -2308,12 +2529,13 @@ def field_sheet(fs, unit):
     tab = fs["tab"]
     eps = 0.5 * 10 ** -unit.decimals
     lt = fs.get("level_titles") or []
-    head, _ = tab.header_texts([fs["id_col"]])
-    per_report = head[2:-4]
-    header = unique_headers([fs["id_col"]] + list(fs["columns"]) + list(lt) + ["Survey Area", "Crop Area in Field"]
+    idc = fs.get("id_cols") or [fs["id_col"]]
+    head, _ = tab.header_texts(idc)
+    per_report = head[len(idc) + 1:-4]
+    header = unique_headers(list(idc) + list(fs["columns"]) + list(lt) + ["Survey Area", "Crop Area in Field"]
                             + per_report + head[-4:] + ["Harvest Status", "Harvest Start Date",
                                                        "Harvest Completion Date"])
-    n_text = 1 + len(fs["columns"]) + len(lt)
+    n_text = len(idc) + len(fs["columns"]) + len(lt)
     kinds = (["text"] * n_text + ["area"] * (2 + len(per_report) + 2) + ["pct", "pct"]
              + ["status", "date", "date"])
     neg = set()
@@ -2338,10 +2560,12 @@ def field_sheet(fs, unit):
         unit_key = fs.get("units", {}).get(k)
         levels = ([shown(v) for v in unit_key] if unit_key is not None else [NO_VALUE] * len(lt)) if lt else []
         vals = tab.row_values(nums)
-        rows.append([shown(k[0])] + list(fs["attrs"].get(k, no_attr)) + levels + [s] + vals + [status, start, done])
+        rows.append([shown(v) for v in k] + list(fs["attrs"].get(k, no_attr)) + levels + [s] + vals
+                    + [status, start, done])
     onums = tab.numbers(OUTSIDE_KEY)
     total = _sum_nums(total, onums)
-    rows.append([F_OUTSIDE] + no_attr + [None] * len(lt) + [None] + tab.row_values(onums) + [None, None, None])
+    rows.append([F_OUTSIDE] + [None] * (len(idc) - 1) + no_attr + [None] * len(lt) + [None] + tab.row_values(onums)
+                + [None, None, None])
     trow = ["Totals"] + [None] * (n_text - 1) + [survey_total] + tab.row_values(total) + [None, None, None]
     facts = {"fields": len(keys), "no_crop": counts[ST_NONE], "status": counts, "rows": len(rows),
              "crop_in_fields": total["total"] - onums["total"], "outside": onums["total"],
@@ -2354,8 +2578,13 @@ def write_field_sheet(ws, fs, unit):
     header, rows, trow, kinds, neg, facts = field_sheet(fs, unit)
     tab = fs["tab"]
     last = dmy(tab.dates[-1])
-    lines = [f"All areas in {unit.text}. Report date {last}. One row per field id of the field survey layer "
-             f"{fs['name']} (column {fs['id_col']}), also the fields without crop.",
+    idc = fs.get("id_cols") or [fs["id_col"]]
+    first = (f"All areas in {unit.text}. Report date {last}. One row per field id of the field survey layer "
+             f"{fs['name']} (column {fs['id_col']}), also the fields without crop." if len(idc) == 1 else
+             f"All areas in {unit.text}. Report date {last}. One row per field of the field survey layer "
+             f"{fs['name']}; a field is identified by the two columns {' and '.join(idc)} together (the id starts "
+             f"again in each {idc[0]}). Also the fields without crop.")
+    lines = [first,
              "Harvest status: P = total harvested % rounded to a whole percent (other classes, e.g. cloud, count as "
              f"not harvested). No crop in the field = '{ST_NONE}'; P = 0: '{ST_NOT}'; P = 1 to 99: '{ST_BEING}'; "
              f"P = 100: '{ST_DONE}'.",
@@ -2426,7 +2655,7 @@ def write_field_sheet(ws, fs, unit):
         else:
             w = {"pct": 16, "status": 22, "date": 13}.get(k, 17)
         ws.column_dimensions[get_column_letter(c)].width = w
-    ws.freeze_panes = ws.cell(row=hr + 1, column=2)
+    ws.freeze_panes = ws.cell(row=hr + 1, column=1 + len(idc))
     ws.auto_filter.ref = f"A{hr}:{get_column_letter(len(header))}{r - 1}"
     ws.page_setup.orientation = "landscape"
     ws.page_setup.fitToWidth = 1
@@ -3435,17 +3664,19 @@ def setup_fields(fields, fields_layer, field_id, field_columns, prev_meta, bound
         return None, None
     name = Path(fields).name
     if pf:
-        if field_id and str(field_id).casefold() != str(pf["id"]).casefold():
-            raise UserError(f"the previous workbook keeps the fields by the id column {pf['id']}; this run asks for "
-                            f"{field_id}. The id column must stay the same for the whole season (the history of every "
-                            f"field is kept under its id); leave --field-id out or give {pf['id']}.")
+        if field_id and [c.casefold() for c in id_list(field_id)] != [c.casefold() for c in id_list(pf["id"])]:
+            raise UserError(f"the previous workbook keeps the fields by the id {id_text(pf['id'])}; this run asks "
+                            f"for {id_text(field_id)}. The id column must stay the same for the whole season (the "
+                            f"history of every field is kept under its id); leave --field-id out or give "
+                            f"{','.join(id_list(pf['id']))}.")
         field_id = pf["id"]
         old, sig = pf.get("file") or {}, file_sig(fields)
         if old.get("name") != sig.get("name") or old.get("size") != sig.get("size"):
             warn(warns, f"the field survey layer is not the same file as for the previous report (then "
                         f"{old.get('name', '?')}, {old.get('size', '?')} bytes; now {sig.get('name')}, "
                         f"{sig.get('size')} bytes): it was changed or replaced. The fields are matched by their id "
-                        f"({field_id}); a field id that is new gets zeros for the earlier reports, and a field id that "
+                        f"({id_text(field_id)}); a field id that is new gets zeros for the earlier reports, and a "
+                        f"field id that "
                         f"is gone keeps its row with its earlier numbers. Check that this is the right layer.")
         elif old.get("mtime") != sig.get("mtime"):
             n = (f"the field survey layer {name} has another date than for the previous report (same name and size); "
@@ -3474,14 +3705,35 @@ def setup_fields(fields, fields_layer, field_id, field_columns, prev_meta, bound
     if rb is not None and fb is not None:
         pc.check_same_place("report", Path(report).name, rcrs, rb, "field survey layer", name, lcrs, fb)
     fl = prepare_fields(src, id_col, columns, area_crs, workers, notes, assume_crs=lcrs)
-    field_notes(fl, unit, notes)
+    field_notes(fl, unit, notes, warns)
     same = boundary_file is not None and Path(fields).resolve() == Path(boundary_file).resolve() and \
         pc.layer_kw(fields).get("layer") == pc.layer_kw(boundary_file).get("layer")
     fl["want_levels"] = not same
     fl["name"] = name
-    fmeta = {"path": str(fields), "file": file_sig(fields), "layer": pc.layer_kw(fields).get("layer"), "id": id_col,
-             "columns": columns}
+    fmeta = {"path": str(fields), "file": file_sig(fields), "layer": pc.layer_kw(fields).get("layer"),
+             "id": id_value(id_col), "columns": columns}
     return fl, fmeta
+
+
+def survey_levels(path, field_id=None, previous=None, notes=None):
+    """The levels when the field survey is also the boundary and no levels were given: its id column(s), so the
+    sheet 'Stats' has one row per field too. The id comes from field_id, else from the previous workbook, else
+    from find_field_id."""
+    if not field_id and previous:
+        try:
+            field_id = (read_previous(previous)[0].get("fields") or {}).get("id")
+        except UserError:
+            field_id = None
+    src = read_field_layer(path, pc.layer_kw(path).get("layer"))
+    cols = resolve_field_id(src, field_id, Path(path).name)
+    if POLY_ID in cols:
+        raise UserError("with 'each polygon is one field' the field survey cannot give the levels; choose the level "
+                        "fields with --levels")
+    n = (f"the boundary layer is the field survey: one row per field in every sheet; levels = the field id "
+         f"({' > '.join(cols)}).")
+    if notes is not None:                       # (printed by run with the other notes of the boundary)
+        notes.append(n)
+    return [{"field": c, "title": c} for c in cols]
 
 
 def run(boundary, levels, report, date, out, previous=None, utm=None, unit=None, class_field=None,
@@ -3544,6 +3796,9 @@ def run(boundary, levels, report, date, out, previous=None, utm=None, unit=None,
                          pc.layer_kw(b_paths[0]).get("layer") if single else None, workers, fallback_crs=rcrs)
     if plan is None:
         boundary = b_paths[0]
+        if not levels and fields and fields == boundary and \
+                pc.layer_kw(fields).get("layer") == pc.layer_kw(boundary).get("layer"):
+            levels = survey_levels(fields, field_id, previous, notes)
         if not levels:
             raise UserError(f"choose the level fields of the boundary layer {boundary.name} (--levels); its fields: "
                             + (", ".join(str(n) for n in pc.vector_info(boundary).get("fields", [])) or "none"))
@@ -3919,9 +4174,12 @@ def _run(boundary, levels, report, date, out, previous, area_crs, unit, class_fi
 
 def id_match_key(key):
     """The form of a field id used to find its history: 101, 101.0 and '101' are one id, and so are 'FA' and 'fa'
-    (a layer saved again in another format, or in another order, keeps the history of its fields)."""
+    (a layer saved again in another format, or in another order, keeps the history of its fields). A two-column
+    id matches on both values."""
     if key == OUTSIDE_KEY:
         return key
+    if len(key) > 1:                                  # a two-column id: both values
+        return tuple(None if v is None else code_text(v).casefold() for v in key)
     v = key[0]
     return None if v is None else code_text(v).casefold()
 
@@ -3981,10 +4239,10 @@ def field_history(fl, fmeta, rep, prev_meta, reports, date, kind, labels, levels
         warn(warns, f"{pc.plural(len(gone), 'field id')} of the previous workbook {'is' if len(gone) == 1 else 'are'} "
                     f"not in the field survey layer any more; {'its row is' if len(gone) == 1 else 'their rows are'} "
                     f"kept (the earlier report columns as they were, nothing in this report) with the status "
-                    f"'{ST_GONE}' and no dates: " + ", ".join(str(shown(k[0])) for k in sorted(
+                    f"'{ST_GONE}' and no dates: " + ", ".join(id_shown(k) for k in sorted(
                         gone, key=row_sort_key)[:10]) + (f" and {len(gone) - 10} more" if len(gone) > 10 else ""))
     freports = [r for r in reports if r["date"] >= first_date]
-    ftab = Table3(values, freports, [{"field": fl["id_col"], "title": fl["id_col"]}], labels, unit, ids,
+    ftab = Table3(values, freports, [{"field": c, "title": c} for c in fl["id_cols"]], labels, unit, ids,
                   keep_empty=True)
     f = 1.0 / unit.m2
     survey = {k: float(a) * f for k, a in zip(ids, fl["survey"])}
@@ -3993,12 +4251,13 @@ def field_history(fl, fmeta, rep, prev_meta, reports, date, kind, labels, levels
     if too_much:
         warn(warns, f"{pc.plural(len(too_much), 'field')} of the field survey "
                     f"{'holds' if len(too_much) == 1 else 'hold'} more crop in this report than "
-                    "their own area (e.g. " + ", ".join(str(shown(k[0])) for k in too_much[:5]) + "): polygons of the "
+                    "their own area (e.g. " + ", ".join(id_shown(k) for k in too_much[:5]) + "): polygons of the "
                     "report overlap each other there and are counted twice. Clean the report.")
     units = {}
     if fl.get("want_levels"):
         units = {k: u for k, u in zip(ids, fl["units"])}
-    return {"tab": ftab, "values": values, "id_col": fl["id_col"], "columns": fl["columns"], "gone": set(gone),
+    return {"tab": ftab, "values": values, "id_col": fl["id_col"], "id_cols": fl["id_cols"],
+            "columns": fl["columns"], "gone": set(gone),
             "attrs": dict(zip(ids, fl["attrs"])), "survey": survey, "units": units,
             "level_titles": [lv["title"] for lv in levels] if fl.get("want_levels") else None,
             "name": fl["name"], "late_start": late, "first_date": first_date, "carried": carried,
@@ -4159,6 +4418,9 @@ def ask_out(default_dir, default_stem, previous=None, label="7) Output folder"):
         return out
 
 
+MAX_LEVELS = 6                 # question mode: more levels than this is a mistake (asked again)
+
+
 def ask_levels(fields, defaults):
     """'How many levels ...' then the field of every level (number or name, never twice) and its title.
     Nothing is asked that has only one possible answer: a layer with one field has one level, and the last
@@ -4169,14 +4431,22 @@ def ask_levels(fields, defaults):
     old_ok = old if all(lv.get("field") in names for lv in old) else []
     n_def = str(len(old_ok) or 1)
 
+    top = min(MAX_LEVELS, len(names))
+    n_def = str(min(int(n_def), top))
+
     def n_check(a):
-        if a.strip().isdigit() and 1 <= int(a) <= len(names):
+        if a.strip().isdigit() and 1 <= int(a) <= top:
             return int(a), None
-        return None, f"Type a number from 1 to {len(names)}."
+        if a.strip().isdigit() and int(a) > MAX_LEVELS:
+            return None, (f"{int(a)} levels is too many: a level is one column whose values make the rows (e.g. "
+                          f"province, then district), not every column of the layer. Type a number from 1 to {top}; "
+                          f"most workbooks have 1 to 4.")
+        return None, f"Type a number from 1 to {top}."
     if len(names) == 1:
         n = 1
         print("2) The layer has one field, so the statistics have one level.")
     else:
+        print("   A level is a column whose values make the rows, e.g. province, district. Most workbooks have 1 to 4.")
         n = pc.ask_text("2) How many levels do you want statistics for?", n_def, n_check)
     levels = []
     for i in range(n):
@@ -4374,19 +4644,68 @@ def ask_boundary(defaults, workers):
             print(f"   {str(e)[0].upper() + str(e)[1:]}")
 
 
+SURVEY_MIN_POLYGONS = 200          # a layer looks like a field survey with at least this many polygons ...
+SURVEY_MAX_MEDIAN_M2 = 0.5e6       # ... whose median area is below 0.5 km2 (districts and provinces are far larger)
+
+
+def looks_like_survey(src):
+    """True when a layer looks like a field survey: many polygons (SURVEY_MIN_POLYGONS or more) and small ones
+    (median area under SURVEY_MAX_MEDIAN_M2, measured in the UTM zone of the data)."""
+    if src["n"] < SURVEY_MIN_POLYGONS:
+        return False
+    gm = _metric_geoms(src)
+    if gm is None:
+        return False
+    gm = gm[~shapely.is_missing(gm)]
+    return bool(len(gm)) and float(np.median(shapely.area(gm))) < SURVEY_MAX_MEDIAN_M2
+
+
+def offer_survey(path, layer):
+    """Question mode, after question 1 with one layer: when it looks like a field survey and its field id is
+    found (find_field_id), one line and one question instead of the level questions. Yes = the levels are the id
+    column(s) and the same layer makes the sheet 'Field data' (only the carried columns are asked). Returns
+    {'levels', 'fset'} or None (the level questions follow)."""
+    try:
+        n_feat = int(pc.vector_info(path).get("features") or 0)
+        if 0 <= n_feat < SURVEY_MIN_POLYGONS:                 # a small layer is not read (-1 = count not known)
+            return None
+        src = read_field_layer(path, pc.layer_kw(path).get("layer"))
+        if not looks_like_survey(src):
+            return None
+        cols, _ = find_field_id(src)
+    except UserError:
+        return None
+    if cols is None:
+        print(f"   This layer looks like a field survey ({src['n']:,} polygons), but no column tells its fields "
+              f"apart. Choose the levels below, or give it as the field survey at question 5b.")
+        return None
+    n_ids = id_check(src, cols)["ids"]
+    print(f"   This layer looks like a field survey ({n_ids:,} fields, id: {id_text(cols)}).")
+    if not pc.ask_yes_no("   Make the field-wise workbook, one row per field?", True):
+        return None
+    id_cols, columns = ask_field_choice(path, pc.layer_kw(path).get("layer"), id_value(cols), quiet_id=True)
+    return {"levels": [{"field": c, "title": c} for c in id_list(id_cols)],
+            "fset": {"fields": Path(path), "fields_layer": layer, "field_id": id_cols, "field_columns": columns}}
+
+
 def interactive(defaults):
     print("Harvest statistics workbook - answer the questions, Enter keeps the [default].\n")
     exts = pc.VECTOR_EXTS
     workers = pc.n_cpus()
     boundary, plan, b_layer = ask_boundary(defaults, workers)
+    survey = None
     if plan is None:
         fields = layer_fields(boundary)
         if not fields:
             raise UserError(f"the boundary layer {boundary.name} has no attribute fields to group by")
-        print(f"   Fields of {boundary.name}:")
-        for line in field_list_lines(fields):
-            print(line)
-        levels = ask_levels(fields, defaults)
+        survey = offer_survey(boundary, b_layer)
+        if survey is not None:
+            levels = survey["levels"]
+        else:
+            print(f"   Fields of {boundary.name}:")
+            for line in field_list_lines(fields):
+                print(line)
+            levels = ask_levels(fields, defaults)
     else:
         b_paths = boundary
         b_layer = b_layer if len(b_paths) == 1 and pc.layer_kw(b_paths[0]) else None
@@ -4484,7 +4803,10 @@ def interactive(defaults):
                     lv["title"] = t
         break
 
-    fset = ask_fields(defaults, prev_meta, edit)
+    if survey is not None and not (prev_meta or {}).get("fields"):
+        fset = survey["fset"]                    # the boundary is the field survey: no question 5b
+    else:
+        fset = ask_fields(defaults, prev_meta, edit)
 
     code_map = ask_code_map(report, class_field, (prev_meta or {}).get("code_map"),
                             defaults.get("code_map") if edit else None)
@@ -4563,7 +4885,8 @@ def interactive(defaults):
         print(f"  class {c:<6}: " + (f"named '{name}'" if name != c else "keeps its code as the name"))
     print(f"  previous    : {previous if previous else 'none (first report)'}")
     if fset["fields"]:
-        print(f"  fields      : {fset['fields']} (id column {fset['field_id']}"
+        print(f"  fields      : {fset['fields']} (id column{'s' if len(id_list(fset['field_id'])) > 1 else ''} "
+              f"{id_text(fset['field_id'])}"
               + (f"; {pc.plural(len(fset['field_columns']), 'column')} carried)" if fset["field_columns"] is not None
                  else "; columns as in the previous workbook)"))
     print(f"  projection  : {utm.name} (EPSG:{utm.to_epsg()})")
@@ -4593,39 +4916,60 @@ def _fields_check(a):
     return pc._file_check(pc.VECTOR_EXTS, "field survey layer")(a)
 
 
-def ask_field_choice(path, layer, given_id=None, given_cols=None):
-    """Question mode, after the field survey layer: the id column (asked only when it is not clear) and the columns
-    carried into the sheet (one line, one question). Returns (id column, columns)."""
-    src = _read_layer(path, layer, False, "field survey", dates_as_text=True)
+def ask_id_column(src, cand, path):
+    """Question mode: the ONE question asked when the field id is not clear: a column, two columns (an id that
+    starts again in each group) or 0 = each polygon is one field. Returns the id as a list of columns."""
+    names = src["fields"]
+    if cand:
+        print(f"   The tool cannot tell which column holds the field id ({', '.join(cand)} could all be it). Columns:")
+    else:
+        print("   The tool cannot tell which column holds the field id: no column and no pair of columns tells the "
+              "fields apart. Columns:")
+    for line in field_list_lines(source_fields(src)):
+        print(line)
+    print("   Type one column, or two columns (e.g. 3,7) when the id starts again in each mill or group, or 0 when "
+          "each polygon is one field (numbered in file order).")
+
+    def one(a):
+        if a.isdigit() and 1 <= int(a) <= len(names):
+            return names[int(a) - 1]
+        low = [x for x in names if x.casefold() == a.casefold()]
+        return low[0] if len(low) == 1 else None
+
+    def check(a):
+        a = a.strip()
+        if a == "0":
+            return [POLY_ID], None
+        parts = [t.strip() for t in a.split(",") if t.strip()]
+        got = [one(t) for t in parts]
+        if not parts or len(parts) > 2 or None in got or len(set(got)) != len(got):
+            return None, f"Type a number from 1 to {len(names)} or a column name, two of them comma separated, or 0."
+        return got, None
+    return pc.ask_text("   Column with the field id", None, check)
+
+
+def ask_field_choice(path, layer, given_id=None, given_cols=None, quiet_id=False):
+    """Question mode, after the field survey layer: the id column(s) (asked only when not clear) and the columns
+    carried into the sheet (one line, one question). Returns (id as a list of columns, columns)."""
+    src = read_field_layer(path, layer)
     names = src["fields"]
     if not names:
         raise UserError(f"the field survey layer {Path(path).name} has no attribute columns (a field id is needed)")
-    got, cand = pick_field_id(src)
-    if given_id in names:
-        got = given_id
-    if got is not None and given_id in (None, got):
-        print(f"   Field id column: {got}")
-        id_col = got
+    given = [c for c in id_list(given_id) if c in names or c == POLY_ID]
+    if given and len(given) == len(id_list(given_id)):
+        id_cols = given
     else:
-        print("   The tool cannot tell which column holds the field id"
-              + (f" ({', '.join(cand)} could all be it)" if cand else "") + ". Columns:")
-        for line in field_list_lines(source_fields(src)):
-            print(line)
-
-        def check(a):
-            a = a.strip()
-            if a.isdigit() and 1 <= int(a) <= len(names):
-                return names[int(a) - 1], None
-            low = [x for x in names if x.casefold() == a.casefold()]
-            if len(low) == 1:
-                return low[0], None
-            return None, f"Type a number from 1 to {len(names)} or a column name."
-        id_col = pc.ask_text("   Column with the field id", given_id if given_id in names else None, check)
+        id_cols, cand = find_field_id(src)
+        if id_cols is None:
+            id_cols = ask_id_column(src, cand, path)
+    if not quiet_id:
+        print(f"   Field id column{'s' if len(id_cols) > 1 else ''}: {id_text(id_cols)}"
+              + (" (together; the id starts again in each " + id_cols[0] + ")" if len(id_cols) > 1 else ""))
     if given_cols is not None and all(c in names for c in given_cols):
-        cols = [c for c in given_cols if c != id_col]
+        cols = [c for c in given_cols if c not in id_cols]
         out = {}
     else:
-        cols, out = default_field_columns(src, id_col)
+        cols, out = default_field_columns(src, id_cols)
     print(f"   Columns carried into the sheet ({len(cols)}): {', '.join(cols) if cols else 'none'}")
     if out:
         print("   Left out: " + "; ".join(f"{', '.join(v)} ({k})" for k, v in out.items()))
@@ -4645,7 +4989,7 @@ def ask_field_choice(path, layer, given_id=None, given_cols=None):
     while True:
         val, hint = drop(raw)
         if hint is None:
-            return id_col, val
+            return id_value(id_cols), val
         print(f"   {hint}")
         raw = pc._input("   Enter = keep these, or type the names to leave out (comma separated): ")
 
@@ -4794,7 +5138,8 @@ def next_report(last):
     print(f"  unit        : {unit.text}")
     pf = meta.get("fields")
     if pf:
-        print(f"  fields      : {pf.get('path')} (id column {pf.get('id')})")
+        print(f"  fields      : {pf.get('path')} (id column{'s' if len(id_list(pf.get('id'))) > 1 else ''} "
+              f"{id_text(pf.get('id'))})")
     if not pc.ask_yes_no("Add the next report to this season? (n = answer all the questions again)", True):
         print()
         return None
@@ -4962,11 +5307,13 @@ def main(argv=None):
     ap.add_argument("--out", default=None, help="output .xlsx (default: <report name>_stats.xlsx next to the report)")
     ap.add_argument("--no-pivot", action="store_true", help="leave the real pivot table out (the plain cross-table stays)")
     ap.add_argument("--fields", default=None, help="field survey layer for the sheet 'Field data' (one row per field "
-                    "id); may be the boundary file itself (default: none; a later report of a season that has the "
-                    "sheet uses the layer stored in the previous workbook)")
+                    "id); may be the boundary file itself, then --levels may be left out (levels = the field id) "
+                    "(default: none; a later report of a season that has the sheet uses the layer stored in the "
+                    "previous workbook)")
     ap.add_argument("--fields-layer", default=None, help="layer of the field survey file when it has several")
-    ap.add_argument("--field-id", default=None, help="column of the field survey layer that holds the field id "
-                    "(default: found by the tool when it is clear)")
+    ap.add_argument("--field-id", default=None, help="column of the field survey layer that holds the field id, or "
+                    "two columns GROUP,ID when the id starts again in each group, e.g. mill_name,field_id (default: "
+                    "found by the tool when it is clear)")
     ap.add_argument("--field-columns", default=None, help="columns of the field survey layer carried into the sheet, "
                     "comma separated (default: every column with values, without GIS leftovers)")
     ap.add_argument("--workers", type=int, default=None, help="threads (default: all cores)")

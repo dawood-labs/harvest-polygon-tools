@@ -213,8 +213,9 @@ python harvest_stats_excel.py
 | Question as printed | What you type | Enter gives |
 |---|---|---|
 | `1) Boundary layer (.shp / .gpkg / .geojson; several files, one per level, or a folder also work):` | your boundary file; or one file per level separated by `;` (drag-and-drop works); or the folder that holds them | the last one |
+| `   This layer looks like a field survey (1,250 fields, id: mill_name + field_id).` then `   Make the field-wise workbook, one row per field? [Y/n]:` (only for a field survey given here: 200 or more polygons, median under 0.5 km2) | Enter = one row per field (levels = the field id; the same file makes the `Field data` sheet, question 5b is skipped); `n` = the level questions below | yes |
 | (the tool lists the fields: `1) name_2 (8 values, e.g. ..., ...)`) | - | - |
-| `2) How many levels do you want statistics for? [1]:` | e.g. `2` | 1 |
+| `2) How many levels do you want statistics for? [1]:` (a level is a column whose values make the rows, e.g. province, district; not every column) | e.g. `2` (more than 6 is asked again) | 1 |
 | `   Field for level 1 (the largest areas):` | a list number or a field name | the last one |
 | `   Column title for this level [name_2]:` | a nicer title, e.g. `Area` | the field name |
 | `   Field for level 2 (inside level 1):` | a list number or a field name | the last one |
@@ -224,7 +225,7 @@ python harvest_stats_excel.py
 | `5) Workbook of the previous report (Enter = this is the first report):` | the workbook of the report before | first report |
 | `5) Workbook of the previous report (type 0 if this is the first report) [...]:` | Enter = the last workbook; `0` = first report | the last workbook |
 | `5b) Field survey layer for a field-wise sheet (Enter = none):` | the field survey file, for the sheet `Field data` | none |
-| `   Field id column: field_id` (or, when not clear, `Column with the field id:`) | a list number or a column name | - |
+| `   Field id column: field_id` (or `Field id columns: mill_name + field_id`; when not clear, `Column with the field id:`) | a list number or a column name; two of them (e.g. `3,7`) when the id starts again in each mill or group; `0` = each polygon is one field | - |
 | `   Columns carried into the sheet (16): ...` then `Enter = keep these, or type the names to leave out` | Enter, or names separated by commas | keep all |
 | `   Name for class 282 [282]:` (only when the report holds a class other than 81 and 82) | a name, e.g. `Cloud` | the code (or the name used before) |
 | `6) Projection ...` and `Unit for areas:` | as in Tools 1 and 2 | the previous workbook's (must stay the same) |
@@ -268,6 +269,17 @@ What the workbook holds:
 | Pivot | pivot table: one row per unit, columns = total crop and harvested in each period (tick more fields in the list on the right) |
 | Field data | only with a field survey (question 5b): one row per field id, see below |
 | Chart data (hidden) | the numbers of the charts |
+
+**Field-wise workbook only (no administrative units).** Give the field survey at question 1 and press Enter at
+`Make the field-wise workbook, one row per field?`. Flags: `--boundary survey.shp --fields survey.shp` (no
+`--levels`): the levels are then the field id.
+
+**Field id.** The tool takes a column named like an id (e.g. `field_id`) only when it really tells the fields
+apart: an id drawn as several polygons must be one field (polygons within 200 m of each other, same attributes).
+When at least 5 ids and more than 20 % of the ids drawn as several polygons fail this (e.g. `field_id` starts again
+at 1 in each mill), the tool uses two columns together: the id plus a group column with few values (e.g.
+`mill_name` + `field_id`). The sheet then shows both columns. Flags: `--field-id field_id` or
+`--field-id mill_name,field_id`.
 
 **Field data sheet.** Give the field survey at question 5b (flags: `--fields survey.shp`). Each field id is one row:
 its id, its survey columns (zone, variety, planting date, ...), the boundary units it lies in (when the boundary is
@@ -316,8 +328,10 @@ Messages:
 | `ERROR: ... this workbook was not written by this tool or its hidden data sheet was removed` | wrong file, or its hidden sheet is gone | give the workbook Tool 3 wrote |
 | `ERROR: the output ... is open in another program` | the workbook is open in Excel | close it, or use another name |
 | `NOTE: field survey: ... field ids are drawn as several polygons ...` | one field is several polygons; it is one row (areas summed, attributes of the largest polygon) | check the ids with different attributes, if any |
+| `NOTE: the boundary layer is the field survey: one row per field ...` | the survey was given as the boundary and as the field survey; the levels are its id | nothing |
 | `NOTE: field survey: ... polygon(s) ... no field id ...` | polygons without id; together one row `(no value)` | fill the ids in the survey if it matters |
-| `ERROR: cannot tell which column of the field survey layer ... holds the field id` | flag mode: no clear id column, or several | add `--field-id COLUMN` |
+| `ERROR: cannot tell which column of the field survey layer ... holds the field id` | flag mode: no clear id column, or several, and no pair of columns | add `--field-id COLUMN` or `--field-id GROUP_COLUMN,ID_COLUMN` |
+| `WARNING: field survey: the id column ... probably does not identify the fields ...` | the id you gave joins polygons that look like different fields (other attributes, or far apart) into one row | give the right id, often two columns: `--field-id GROUP_COLUMN,ID_COLUMN` |
 | `WARNING: the previous workbook has no field data: the sheet 'Field data' starts with this report ...` | the field survey was given in the middle of the season; earlier per-field values are unknown | nothing; for the whole season, make the workbooks again from the first report with the field survey |
 | `ERROR: the previous workbook has the sheet 'Field data', made from ... but that file is not found any more` | the field survey file was moved or deleted | give it again with `--fields` (question mode asks for its new place) |
 | `WARNING: the field survey layer is not the same file as for the previous report ...` | the survey was changed or replaced | check it is the right layer; fields are matched by their id |
@@ -339,5 +353,9 @@ python harvest_stats_excel.py --boundary D:\data\levels --report C:\work\report1
 With the field survey (the id column and columns are optional; the tool finds them when it can):
 ```
 python harvest_stats_excel.py --boundary D:\data\levels --fields D:\data\survey.shp --field-id field_id --report C:\work\report1.shp
+```
+Field-wise only (the survey is the boundary; the id may be two columns):
+```
+python harvest_stats_excel.py --boundary D:\data\survey.shp --fields D:\data\survey.shp --field-id mill_name,field_id --report C:\work\report1.shp
 ```
 `--no-pivot` leaves the pivot table out (if Excel refuses it).
