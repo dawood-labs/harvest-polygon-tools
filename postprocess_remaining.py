@@ -26,8 +26,15 @@ Steps (same result as the model)
   82 is cut back.
   7. Output: EPSG:4326, fields predicted (81 / 82) and ONE area field in the --unit: area_ac
      (acres, 3 decimals, default), area_ha, area_rai (1 rai = 1,600 m2), area_m2 or area_km2.
-     Pieces below 0.01 m2 (numerical noise) are dropped. Check: 81 + 82 = the area of the
-     union of L1 (warning above 0.01 % difference, in every unit).
+     Pieces below 0.01 m2 (numerical noise) are dropped. All of the work above is done in the
+     working CRS (the CRS of L1). For writing, edges longer than 25 m get extra vertices (a straight
+     line of a projected CRS is curved in degrees) and the polygons are projected to EPSG:4326; a
+     polygon that touches itself (or nearly) can cross itself after the projection: it is rebuilt
+     from its own outline on the same ground, split into single polygons where it touched itself.
+     Check: the polygons of the SAVED file (counts and areas in the result table) add up to the area
+     of the union of L1; a difference above numerical noise (half of the last decimal shown, the
+     noise pieces removed and one millionth of the area) is a CHECK. The sum of the rounded area
+     column is shown with the change made by the rounding.
   8. Quality gate before writing and a check of the saved file (read back), as in
      preprocess_classified.py: single valid 2D polygons only, no null / empty / zero-area shapes,
      no repeated vertices, no overlaps (same class: dissolved; 81 and 82: 81 wins). Exit code 3
@@ -87,6 +94,11 @@ import shapely  # noqa: E402
 from shapely import STRtree  # noqa: E402
 
 CACHE_VERSION = 2                     # bump whenever saved chunk results change meaning
+WRITE_VERSION = 2                     # bump whenever the writing step changes the saved file
+SEGMENT_M = 25.0                      # longest edge (metres) before the projection to EPSG:4326, see densify
+FINE_SEGMENT_M = 5.0                  # ... for a polygon that is invalid after the projection, see fix_projected
+DEEP_DEG = 1e-8                       # a face point closer than this (degrees, about 1 mm) to the outline is moved
+REBUILD_GRIDS = (None, 1e-12, 1e-10)  # noding grids (degrees; None = full precision) tried in turn, see fix_projected
 ACRE_M2 = 4046.85642
 REMAIN, HARVEST = 81, 82
 NOISE_M2 = 0.01                       # pieces below this area are numerical noise, always dropped
@@ -706,8 +718,8 @@ def stage_keys(final_path, l1_path, out, area_crs, a):
           "assume_crs": bool(a["assume_crs"])}
     k2 = {"overlay": pc._hash(k1), "epsg": area_crs.to_epsg() or area_crs.to_wkt(), "rule": bool(a["rule"]),
           "sliver_acres": a["sliver_acres"] if a["rule"] else None}
-    k3 = {"classes": a["classes"], "out": str(Path(out).resolve()), "classes_key": pc._hash(k2),
-          "unit": pc.get_unit(a.get("unit")).key}
+    k3 = {"version": WRITE_VERSION, "classes": a["classes"], "out": str(Path(out).resolve()),
+          "classes_key": pc._hash(k2), "unit": pc.get_unit(a.get("unit")).key}
     return k1, k2, k3
 
 
@@ -1127,9 +1139,186 @@ def finish_classes(tasks, work, clusters_path, wcrs, area_crs, tol, workers, bud
     return st
 
 
+def densify(geoms, crs, metres=None):
+    """Edges longer than `metres` (default SEGMENT_M) get extra vertices (a geographic CRS: no change).
+    A straight edge of the working CRS is a slightly curved line in degrees (measured in a UTM zone at
+    mid latitudes: 1.3 mm off the straight line over 466 m, 0.06 mm over 100 m, 0.004 mm over 25 m,
+    growing with the square of the length): where one polygon has a long edge and its neighbour has
+    vertices along the same line, the two would overlap or leave a gap after the projection to
+    EPSG:4326, and a vertex that lies a hair from an edge of its own polygon can end up on the other
+    side of it."""
+    crs = pyproj.CRS(crs)
+    if crs.is_geographic or len(geoms) == 0:
+        return geoms
+    f = crs.axis_info[0].unit_conversion_factor if crs.axis_info else 1.0
+    return shapely.segmentize(geoms, (metres or SEGMENT_M) / (f or 1.0))
+
+
+def _node_self(lines, grid):
+    """Every boundary noded with itself (grid: snap-rounding grid in degrees, None = full precision);
+    None where GEOS fails."""
+    try:
+        return shapely.union(lines, lines, grid_size=grid)
+    except shapely.errors.GEOSException:
+        out = np.empty(len(lines), dtype=object)
+        for k, x in enumerate(lines):
+            try:
+                out[k] = shapely.union(x, x, grid_size=grid)
+            except shapely.errors.GEOSException:
+                out[k] = None
+        return out
+
+
+def _union_faces(faces, grid):
+    if len(faces) == 1:
+        return faces[0]
+    try:
+        return shapely.coverage_union_all(faces)        # faces of one noded outline share their edges exactly
+    except (shapely.errors.GEOSException, AttributeError):
+        try:
+            return shapely.union_all(faces, grid_size=grid)
+        except shapely.errors.GEOSException:
+            return None
+
+
+def _deep_points(faces):
+    """A point inside each face, away from its outline: the point GEOS picks inside a polygon can lie
+    a hair from the outline (a face with a long thin spike); then the centre of the largest triangle
+    of the face is taken (shapely 2.1 or newer)."""
+    pts = shapely.point_on_surface(faces)
+    near = shapely.distance(pts, shapely.boundary(faces)) < DEEP_DEG
+    if near.any() and hasattr(shapely, "constrained_delaunay_triangles"):
+        ix = np.flatnonzero(near)
+        tri, ti = shapely.get_parts(shapely.constrained_delaunay_triangles(faces[ix]), return_index=True)
+        if len(tri):
+            order = np.lexsort((-shapely.area(tri), ti))
+            first = order[np.r_[True, np.diff(ti[order]) != 0]]
+            pts = pts.copy()
+            pts[ix[ti[first]]] = shapely.centroid(tri[first])
+    return pts
+
+
+def rebuild_projected(g4, src, src_crs, grid=None):
+    """Valid polygons for polygons that became invalid in EPSG:4326 (g4) although they are valid in
+    the working CRS (src). Such a polygon touches itself, or nearly (a pinch between two lobes, a
+    hairline spike); the projection moves its vertices by rounding amounts and the outline then
+    crosses itself. The outline is noded with itself and cut into its faces; a face is kept when a
+    point well inside it lies inside the polygon in the working CRS (where the polygon is valid). So
+    the result covers the same ground; it is split into single polygons where it only touched itself.
+    grid: noding grid in degrees (None = full precision, which keeps near touches apart as they were).
+    Returns one array of polygons per input (empty when nothing could be rebuilt)."""
+    n = len(g4)
+    out = [np.array([], dtype=object) for _ in range(n)]
+    if n == 0:
+        return out
+    noded = _node_self(shapely.boundary(g4), grid)
+    have = np.flatnonzero(~shapely.is_missing(noded))
+    lines, li = shapely.get_parts(noded[have], return_index=True)
+    cuts = np.flatnonzero(np.diff(li)) + 1
+    cols = np.array([shapely.polygonize(x) for x in np.split(lines, cuts)], dtype=object)
+    faces, fi = shapely.get_parts(cols, return_index=True)
+    owner = have[li[np.concatenate([[0], cuts])][fi]] if len(lines) else np.zeros(0, dtype=np.int64)
+    m = shapely.get_type_id(faces) == 3
+    faces, owner = faces[m], owner[m]
+    if len(faces) == 0:
+        return out
+    pts = _deep_points(faces)
+    xy = shapely.get_coordinates(pts)
+    x, y = pyproj.Transformer.from_crs(4326, src_crs, always_xy=True).transform(xy[:, 0], xy[:, 1])
+    keep = shapely.contains_xy(src[owner], x, y)
+    faces, owner = faces[keep], owner[keep]
+    order = np.argsort(owner, kind="stable")
+    faces, owner = faces[order], owner[order]
+    grp = np.split(np.arange(len(faces)), np.flatnonzero(np.diff(owner)) + 1) if len(faces) else []
+    if not grp:
+        return out
+    merged = np.array([_union_faces(faces[x], grid) for x in grp], dtype=object)
+    parts, pi = shapely.get_parts(merged, return_index=True)
+    m = (shapely.get_type_id(parts) == 3) & ~shapely.is_empty(parts)
+    parts, pi = parts[m], pi[m]
+    who = owner[[x[0] for x in grp]][pi]                  # sorted: groups are in owner order
+    for x in np.split(np.arange(len(parts)), np.flatnonzero(np.diff(who)) + 1):
+        if len(x):
+            out[who[x[0]]] = parts[x]
+    return out
+
+
+def fix_projected(g4, src, cls, m2, src_crs, area_crs, workers, rep, orig=None):
+    """Polygons that the projection to EPSG:4326 made invalid: first projected again from `orig` (the
+    polygons before densify) with edges of at most FINE_SEGMENT_M (same polygon, more vertices); those
+    still invalid are rebuilt (rebuild_projected) in parallel threads. A rebuilt polygon can become
+    several polygons (each gets the class of its source and its own area); parts below NOISE_M2 are
+    dropped. Polygons that stay invalid are left to the quality gate. Returns (geoms, classes, m2)."""
+    n = len(g4)
+    if n == 0:
+        return g4, cls, m2
+    with ThreadPoolExecutor(max(1, workers)) as ex:
+        valid = np.concatenate(list(ex.map(lambda ix: shapely.is_valid(g4[ix]), pc._chunks(n, workers))))
+        todo = np.flatnonzero(~valid)
+        if len(todo) == 0:
+            return g4, cls, m2
+        if orig is not None and not pyproj.CRS(src_crs).is_geographic:
+            g4, src = g4.copy(), src.copy()
+            s2 = densify(orig[todo], src_crs, FINE_SEGMENT_M)
+            p2 = pc.project_geoms(s2, src_crs, 4326, workers)
+            ok = shapely.is_valid(p2)
+            g4[todo[ok]], src[todo] = p2[ok], s2
+            todo = todo[~ok]
+            if len(todo) == 0:
+                return g4, cls, m2
+        crs = pyproj.CRS(src_crs)
+        f = 1.0 if crs.is_geographic or not crs.axis_info else (crs.axis_info[0].unit_conversion_factor or 1.0)
+        noise = 0.0 if crs.is_geographic else NOISE_M2 / f ** 2
+        done, best = {}, {}
+        for grid in REBUILD_GRIDS:       # full precision first; a grid only where that fails
+            k = max(1, min(workers, len(todo) // 20))
+            ixs = [ix for ix in np.array_split(todo, k) if len(ix)]
+            res = [p for r in ex.map(lambda ix: rebuild_projected(g4[ix], src[ix], src_crs, grid), ixs) for p in r]
+            cnt = np.array([len(p) for p in res], dtype=np.int64)
+            allp = np.concatenate(res) if cnt.sum() else empty()
+            pa = np.bincount(np.repeat(np.arange(len(res)), cnt), shapely.area(pc.project_geoms(allp, 4326, crs)),
+                             minlength=len(res)) if len(allp) else np.zeros(len(res))
+            sa = shapely.area(src[todo])
+            for j, (i, p) in enumerate(zip(todo, res)):  # valid, and the area of the polygon in the working CRS
+                if len(p) and shapely.is_valid(p).all():
+                    err = abs(pa[j] - sa[j])
+                    if err <= noise + 1e-6 * sa[j]:
+                        done[int(i)] = p
+                    elif int(i) not in best or err < best[int(i)][0]:
+                        best[int(i)] = (err, p)
+            todo = np.array([i for i in todo if int(i) not in done], dtype=np.int64)
+            if len(todo) == 0:
+                break
+        for i in todo:                   # no grid gave the same area: the closest result
+            if int(i) in best:
+                done[int(i)] = best[int(i)][1]
+    if not done:
+        return g4, cls, m2
+    bad = np.array(sorted(done), dtype=np.int64)
+    res = [done[int(i)] for i in bad]
+    cnt = np.ones(n, dtype=np.int64)
+    cnt[bad] = [len(p) for p in res]
+    rows = np.repeat(np.arange(n), cnt)
+    start = np.concatenate([[0], np.cumsum(cnt)[:-1]])
+    g, a, new = g4[rows].copy(), m2[rows].copy(), np.zeros(len(rows), dtype=bool)
+    for i, p in zip(bad, res):
+        s = start[i]
+        g[s:s + len(p)] = p
+        new[s:s + len(p)] = True
+    a[new] = area_m2(g[new], pyproj.CRS(4326), area_crs)
+    keep = ~new | (a >= NOISE_M2)
+    rep["rebuilt"] = rep.get("rebuilt", 0) + len(bad)
+    if (~keep).any():
+        rep["rebuilt_noise"] = rep.get("rebuilt_noise", 0) + int((~keep).sum())
+    return g[keep], cls[rows][keep], a[keep]
+
+
 def write_output(classified, out, wcrs, classes, workers, batch=200_000, unit=None, area_crs=None):
-    """Write the classes; the area field is in the unit (area_ac, area_ha, ...). Every batch passes the
-    quality gate (pc.gate) in the form it is written (EPSG:4326); the saved file is read back and checked."""
+    """Write the classes; the area field is in the unit (area_ac, area_ha, ...). Long edges are densified
+    and the polygons are projected to EPSG:4326; polygons that the projection made invalid are rebuilt
+    on the same ground (fix_projected). Every batch then passes the quality gate (pc.gate) in the form
+    it is written; the saved file is read back and checked. The returned counts and areas are those of
+    the saved features (exact areas and the sums of the rounded area column)."""
     out = Path(out)
     unit = pc.get_unit(unit)
     tmp = out.with_name(out.stem + "__partial" + out.suffix)
@@ -1138,7 +1327,7 @@ def write_output(classified, out, wcrs, classes, workers, batch=200_000, unit=No
             x.unlink()
     driver = pc.driver_of(out)
     layer = None if driver == "ESRI Shapefile" else out.stem
-    st = {"count": 0, "first": True, REMAIN: [0, 0.0, 0.0], HARVEST: [0, 0.0, 0.0]}
+    st = {"count": 0, "first": True, REMAIN: [0, 0.0, 0.0, 0.0], HARVEST: [0, 0.0, 0.0, 0.0]}
     repairs = {}
     to4326 = pyproj.CRS(wcrs) != pyproj.CRS(4326)
     buf = []
@@ -1153,15 +1342,17 @@ def write_output(classified, out, wcrs, classes, workers, batch=200_000, unit=No
         st["first"] = False
         buf.clear()
 
-    n = 0
-    for d in pc._iter_chunks(classified):
-        m = np.isin(d["cls"], classes)
-        if not m.any():
-            continue
-        wkb, cls, m2 = d["wkb"][m], d["cls"][m], d["m2"][m]
+    n = [0]
+
+    def process(group):
+        wkb = np.concatenate([x[0] for x in group])
+        cls = np.concatenate([x[1] for x in group])
+        m2 = np.concatenate([x[2] for x in group])
         g = shapely.from_wkb(wkb)
         if to4326:
-            g = pc.project_geoms(g, wcrs, 4326, workers)
+            src = densify(g, wcrs)
+            g4 = pc.project_geoms(src, wcrs, 4326, workers)
+            g, cls, m2 = fix_projected(g4, src, cls, m2, wcrs, area_crs or wcrs, workers, repairs, orig=g)
             wkb = pc.to_wkb(g)
         g2, rows, changed = pc.gate(g, cls, repairs)       # the features exactly as they are written
         if changed.any() or len(g2) != len(g):
@@ -1179,12 +1370,28 @@ def write_output(classified, out, wcrs, classes, workers, batch=200_000, unit=No
             st[c][0] += int((cls == c).sum())
             st[c][1] += float(a_ac[cls == c].sum())
             st[c][2] += float(a[cls == c].sum())
+            st[c][3] += float(m2[cls == c].sum()) / ACRE_M2
         buf.append((wkb, cls, a))
-        n += len(wkb)
+        n[0] += len(wkb)
         st["count"] += len(wkb)
-        if n >= batch:
+        if n[0] >= batch:
             flush()
-            n = 0
+            n[0] = 0
+
+    # the saved chunks are small: they are taken in groups (one projection, repair and gate per group)
+    group, n_group, b_group = [], 0, 0
+    for d in pc._iter_chunks(classified):
+        m = np.isin(d["cls"], classes)
+        if not m.any():
+            continue
+        group.append((d["wkb"][m], d["cls"][m], d["m2"][m]))
+        n_group += int(m.sum())
+        b_group += sum(map(len, group[-1][0]))
+        if n_group >= 100_000 or b_group >= pc.FINAL_GROUP_BYTES:
+            process(group)
+            group, n_group, b_group = [], 0, 0
+    if group:
+        process(group)
     flush()
     if st["first"]:
         pc.write_vector(tmp, empty(), [np.zeros(0, dtype="int32"), np.zeros(0)], ["predicted", unit.field], driver,
@@ -1196,7 +1403,8 @@ def write_output(classified, out, wcrs, classes, workers, batch=200_000, unit=No
     written, note = pc.install_output(tmp, out)
     res = {"count": st["count"], "n81": st[REMAIN][0], "acres81": st[REMAIN][1], "n82": st[HARVEST][0],
            "acres82": st[HARVEST][1], "unit": unit.key, "col81": st[REMAIN][2], "col82": st[HARVEST][2],
-           "repairs": repairs, "geom": pc.geometry_check(written)}
+           "saved81": st[REMAIN][3], "saved82": st[HARVEST][3], "repairs": repairs,
+           "geom": pc.geometry_check(written)}
     return res, written, note
 
 
@@ -1215,6 +1423,10 @@ def _summary_lines(st, wst, ans):
     unit = pc.unit_of_record(ans)
     f = lambda v: pc.from_acres(v, unit)          # noqa: E731
     w, d = unit.word, unit.decimals
+    st = dict(st)
+    if wst and "saved81" in wst:                  # the polygons really in the saved file (written classes)
+        for c in CLASS_CHOICES[ans["classes"]]:
+            st[f"n{c}"], st[f"acres{c}"] = wst[f"n{c}"], wst[f"saved{c}"]
     a81, a82, ul = f(st["acres81"]), f(st["acres82"]), f(st["l1_union_acres"])
     diff = a81 + a82 - ul
     pct = 100 * diff / ul if ul else 0.0
@@ -1242,29 +1454,55 @@ def print_summary(st, wst, ans, out=None, work=None, clean=False, times=None, no
     for x in notes or ():
         print(f"NOTE: {x}")
     unit = pc.unit_of_record(ans)
-    a81, a82, ul = st["acres81"], st["acres82"], st["l1_union_acres"]
+    classes = CLASS_CHOICES[ans["classes"]]
+    ul = st["l1_union_acres"]
+    count = {REMAIN: st["n81"], HARVEST: st["n82"]}
+    area = {REMAIN: st["acres81"], HARVEST: st["acres82"]}
+    saved = bool(wst) and "saved81" in wst
+    if saved:                                    # the polygons really in the saved file (written classes)
+        for c in classes:
+            count[c], area[c] = wst[f"n{c}"], wst[f"saved{c}"]
+    a81, a82 = area[REMAIN], area[HARVEST]
     diff = a81 + a82 - ul
     pct = 100 * diff / ul if ul else 0.0
-    ok = abs(pct) <= 0.01
+    q = 10 ** -unit.decimals                      # last decimal shown, in the unit
+    rep = (wst or {}).get("repairs") or {}
+    # numerical noise: half of the last decimal shown, the noise pieces removed (each below NOISE_M2) and
+    # one millionth of the area (rounding in the overlay and the projection)
+    allow = (pc.to_acres(q / 2, unit) + st["noise_overlay_m2"] / ACRE_M2
+             + (st.get("noise", 0) + rep.get("rebuilt_noise", 0)) * NOISE_M2 / ACRE_M2 + 1e-6 * ul)
+    ok = abs(diff) <= allow if saved else abs(pct) <= 0.01
     n = lambda v: f"{v:,}"          # noqa: E731
     ac = lambda v: pc.area_text(pc.from_acres(v, unit), unit)          # noqa: E731
     share = lambda v: pc.pct_text(v, a81 + a82).rjust(9)              # noqa: E731
     table = [("Class", "Polygons", unit.header, "% of area"),
-             ("  81  Remaining cane", n(st["n81"]), ac(a81), share(a81)),
-             ("  82  Harvested", n(st["n82"]), ac(a82), share(a82)),
-             ("  Total (81 + 82)", n(st["n81"] + st["n82"]), ac(a81 + a82), share(a81 + a82))]
-    classes = CLASS_CHOICES[ans["classes"]]
+             ("  81  Remaining cane", n(count[REMAIN]), ac(a81), share(a81)),
+             ("  82  Harvested", n(count[HARVEST]), ac(a82), share(a82)),
+             ("  Total (81 + 82)", n(count[REMAIN] + count[HARVEST]), ac(a81 + a82), share(a81 + a82))]
     if wst:
         w_sum = sum(wst.get(f"col{c}", wst[f"acres{c}"]) for c in classes)
-        exact = pc.from_acres(sum({REMAIN: a81, HARVEST: a82}[c] for c in classes), unit)
-        if abs(w_sum - exact) > 10 ** -unit.decimals:
-            table.extend(pc.wrap_rows(f"Note: adding up the {unit.field} column of the file gives "
-                                      f"{pc.area_text(w_sum, unit)} {unit.text} (each polygon is rounded to "
-                                      f"{unit.decimals} decimal{'s' if unit.decimals != 1 else ''})."))
-    check = [("  L1 area", "", ac(ul)),
-             ("  Difference", "", ac(diff), f"({abs(pct):.4f} %)  {'OK' if ok else 'CHECK'}")]
+        exact = pc.from_acres(sum(area[c] for c in classes), unit)
+        nw = sum(count[c] for c in classes)
+        rnd, most = w_sum - exact, nw * q / 2    # change made by the rounding; the most it can ever be
+        if abs(rnd) > q or not ok:
+            dec = f"{unit.decimals} decimal{'s' if unit.decimals != 1 else ''}"
+            head = (f"adding up the {unit.field} column of the file gives {pc.area_text(w_sum, unit)} {unit.text}; "
+                    f"rounding each of the {nw:,} polygons to {dec} changes the total by {rnd:+,.{unit.decimals}f} "
+                    f"(never more than {most:,.{unit.decimals}f})")
+            if ok:
+                table.extend(pc.wrap_rows(f"Note: {head}."))
+            else:
+                table.extend(pc.wrap_rows(f"CHECK: {head}; the rest, {pc.from_acres(diff, unit):+,.{unit.decimals}f}, "
+                                          f"is a real difference from L1, not rounding."))
+    check = [("  L1 area", "", ac(ul))]
+    if saved:
+        check.append(("  Saved file", "", ac(a81 + a82)))
+    check.append(("  Difference", "", ac(diff), f"({abs(pct):.4f} %)  {'OK' if ok else 'CHECK'}"))
     if not ok:
-        check.extend(pc.wrap_rows(f"WARNING: 81 + 82 differs from the area of L1 by {pct:.4f} % (more than 0.01 %)"))
+        what = "the polygons in the saved file differ" if saved else "81 + 82 differs"
+        limit = f"more than numerical noise, {ac(allow)} {unit.text}" if saved else "more than 0.01 %"
+        by = f"{pc.from_acres(diff, unit):+,.{unit.decimals}f} {unit.text}"
+        check.extend(pc.wrap_rows(f"WARNING: {what} from the area of L1 by {by} ({pct:.4f} %; {limit})."))
     if st["l1_overlap_groups"]:
         g = st["l1_overlap_groups"]
         check.extend(pc.wrap_rows(f"L1 polygons overlap each other in {pc.plural(g, 'place')}; the overlap is "
