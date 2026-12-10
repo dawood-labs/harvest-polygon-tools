@@ -236,6 +236,7 @@ Questions (Enter keeps the value in [brackets]):
    Class field: predicted
 4) Report date (YYYY-MM-DD or DD-MM-YYYY) [2026-01-12]:
 5) Workbook of the previous report (Enter = this is the first report):
+5b) Field survey layer for a field-wise sheet (Enter = none):
 6) Projection used to calculate areas (detected from the data extent):
    Unit for areas:
 7) Output folder [...]:
@@ -298,7 +299,8 @@ python harvest_stats_excel.py --boundary D:\data\levels --report report_2026-01-
 ```
 
 Other flags: `--date`, `--class-field`, `--class-names 282=Cloud`, `--unit`, `--utm`, `--no-pivot`, `--boundary-layer`
-(one boundary file only), `--report-layer`.
+(one boundary file only), `--report-layer`, `--fields`, `--fields-layer`, `--field-id`, `--field-columns` (see
+"Field-wise sheet").
 
 Memory: before reading the report the tool looks at the free memory of the machine (minus the same buffer as the
 other tools: 20 % of it, between 0.5 and 1 GB). A report that fits is read at once; a larger one is read in parts and
@@ -313,6 +315,60 @@ are not degrees and two inputs given as layers of one file are reported or refus
 In question mode the second and later reports of a season need only the new report: the script folder remembers
 the last workbook, and boundary, levels, projection and unit are taken from it. A class other than 81 and 82 can
 be given a name (Enter keeps the code); the name is used in the column headers and carried to later reports.
+
+### Field-wise sheet (optional)
+
+Give the field survey layer and the workbook gets one more sheet, `Field data`: one row per field, so the reader
+can match every field with their own database through the original field id.
+
+- Question mode: question `5b)` (Enter = none). Flag mode: `--fields survey.shp` (`--fields-layer NAME` for a
+  GeoPackage with several layers).
+- The field survey may be the boundary file itself, or another layer (the usual case: boundary = administrative
+  units, fields = the survey). With another layer, each field also gets the boundary unit that holds the largest
+  share of its area (`(no value)` when it lies outside every unit).
+- Field id column: found without asking when it is clear (a column named like an id, e.g. `field_id`, or `name`,
+  that is filled for most polygons and has many different values; columns holding the same values count as one).
+  Otherwise question mode asks once; flag mode stops and asks for `--field-id COLUMN`.
+- Columns carried: every column that has values, in file order, without the id column, GIS leftovers (`layer`,
+  `path`, `Shape_Leng`, `Shape_Area`, `OBJECTID`, ...) and columns that only repeat the id. Question mode shows the
+  list once: Enter keeps it, or type the names to leave out. Flags: `--field-columns a,b,c` gives the exact list.
+- A field id drawn as several polygons is ONE row: areas summed, overlapping parts counted once, attributes of its
+  largest polygon. A NOTE says how many ids have several polygons and how many of those have different attributes.
+  Polygons without an id are one row `(no value)` (NOTE).
+- Every field of the survey is a row, also fields without crop. Crop outside every field is normal (the map finds
+  cane the survey misses): it is the row `(outside the field survey)`, before the `Totals` row.
+- Later reports: the layer, the id column and the columns are stored in the workbook, so nothing new is asked. If
+  the file was moved, question mode asks for its new place and flag mode stops with a clear message (give
+  `--fields`). A changed file gives a WARNING; fields are matched by their id (a new id gets zeros for the earlier
+  reports, a gone id keeps its row with the status `Not in the field survey` and no dates). Ids are matched the
+  same way when they are written as a number in one report and as text in the next, or in another letter case.
+  The id column must stay the same all season.
+- Started in the middle of a season (the previous workbook has no field data): the sheet starts with this report,
+  with a WARNING and a note in the sheet. Start and completion dates are then found from that report on. If that
+  report is incremental the tool stops: the earlier harvest cannot be given to the fields (make the workbooks again
+  from the first report with the field survey).
+
+Columns of `Field data`, in this order:
+
+| Column | Meaning |
+|---|---|
+| the id column | the field id, as in the survey |
+| the carried columns | zone, variety, cane type, planting date, ... (dates are real Excel dates) |
+| one column per level | only when the boundary is another layer: the unit holding most of the field |
+| Survey Area | area of the field's polygons (overlaps once) |
+| Crop Area in Field | crop mapped inside the field at the latest report (all codes) |
+| per report | the same columns as `Stats`: `Crop Harvested on DD-MM-YYYY` (harvested in that period) and the other codes |
+| Total Harvested Crop / Total Remaining Crop (date) | as in `Stats` |
+| Total Harvested Crop % / Total Remaining Crop % (date) | share of the field's crop |
+| Harvest Status | P = total harvested % rounded to a whole percent. No crop = `No Sugarcane Detected`; P = 0: `Not Harvested`; 1 to 99: `Being Harvested`; 100: `Harvested` |
+| Harvest Start Date | the first report from which P stays at 1 or more |
+| Harvest Completion Date | the first report from which P stays at 100 |
+
+Status and dates are worked out the same way, so they never contradict each other. The result block gets a
+`Field data check`: crop in the fields + crop outside every field must equal the report total; the sheet must give
+the same totals per class as `Stats` on every report date (two different overlays, so this can really fail); no
+field may hold more crop than its own area. It shows `OK` or `CHECK`, then the number of fields, those without crop
+and the count per status. Without a field survey nothing changes.
 
 ### Columns of the table
 
@@ -358,6 +414,7 @@ The last row is `Totals` (the percentages are computed from the totals).
 |---|---|
 | Dashboard | title band; five tiles (crop, harvested, remaining, harvest pace per day, estimated finish date); key findings in plain sentences; up to four charts, each answering one question (Excel charts, editable); a progress table of the first level |
 | Stats | the table at the finest level, frozen header, filter, Totals row |
+| Field data | only with a field survey: one row per field id (see above) |
 | Pivot | a real pivot table on the Stats table: one row per unit of the first level with its lower levels under it; columns = total crop and harvested in each period; the four total columns are in the field list, not ticked. The same numbers stay as plain cells with `--no-pivot` |
 | Chart data (hidden) | the numbers the charts read; right-click a sheet tab > Unhide to see it |
 | (very hidden) | a machine-readable copy of all numbers; the next run reads only this. Edit the visible sheets freely |

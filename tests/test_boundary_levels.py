@@ -161,7 +161,7 @@ def test_name_field_picked_or_asked(tmp_path, monkeypatch, capsys, _state_dir):
     assert stats_table(out)[1] == stats_table(ref)[1]
     # question mode: ONE question for that file, then the summary
     (_state_dir / "last_run_stats.json").unlink()                   # a new season: no "add the next report?"
-    left = typed(monkeypatch, [f"{r}; {b}", "1", "", str(rp), "", "", "32631", "", str(tmp_path), "q", "", ""])
+    left = typed(monkeypatch, [f"{r}; {b}", "1", "", str(rp), "", "", "", "32631", "", str(tmp_path), "q", "", ""])
     hs.main(["--ask"])
     text = capsys.readouterr().out
     assert list(left) == []
@@ -276,6 +276,7 @@ def test_question_mode_needs_two_answers_for_the_boundary_and_the_next_report_on
     # boundary: the folder and Enter at the summary; nothing else is asked about the levels
     left = typed(monkeypatch, [str(folder), "",                       # 1) boundary, "Is this right?"
                                str(r1), "", "",                       # report, date (from the name), first report
+                               "",                                    # no field survey
                                "32631", "", str(tmp_path), "one",     # projection, unit, output folder and name
                                "", ""])                               # Start, close
     hs.main(["--ask"])
@@ -310,7 +311,7 @@ def test_question_mode_change_at_the_summary(tmp_path, monkeypatch, capsys):
     rp = crop_report(tmp_path)
     # 'e' at the summary: leave the blocks out (order 1,3) and give titles; then the summary again
     left = typed(monkeypatch, [f'"{p}" "{b}" "{r}"', "e", "1,3", "Region", "Part", "",
-                               str(rp), "", "", "32631", "", str(tmp_path), "e2", "", ""])
+                               str(rp), "", "", "", "32631", "", str(tmp_path), "e2", "", ""])
     hs.main(["--ask"])
     text = capsys.readouterr().out
     assert list(left) == []

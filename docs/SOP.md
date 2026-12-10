@@ -223,6 +223,9 @@ python harvest_stats_excel.py
 | `4) Report date (YYYY-MM-DD or DD-MM-YYYY) [2026-01-12]:` | Enter, or the date | the date in the file name |
 | `5) Workbook of the previous report (Enter = this is the first report):` | the workbook of the report before | first report |
 | `5) Workbook of the previous report (type 0 if this is the first report) [...]:` | Enter = the last workbook; `0` = first report | the last workbook |
+| `5b) Field survey layer for a field-wise sheet (Enter = none):` | the field survey file, for the sheet `Field data` | none |
+| `   Field id column: field_id` (or, when not clear, `Column with the field id:`) | a list number or a column name | - |
+| `   Columns carried into the sheet (16): ...` then `Enter = keep these, or type the names to leave out` | Enter, or names separated by commas | keep all |
 | `   Name for class 282 [282]:` (only when the report holds a class other than 81 and 82) | a name, e.g. `Cloud` | the code (or the name used before) |
 | `6) Projection ...` and `Unit for areas:` | as in Tools 1 and 2 | the previous workbook's (must stay the same) |
 | `7) Output folder [...]:` / `   Output name (saved as .xlsx) [...]:` | a folder / a name | report folder / report name + `_stats` |
@@ -263,7 +266,23 @@ What the workbook holds:
 | Dashboard | key numbers in tiles (with harvest pace and an estimated finish date), key findings as text, charts, a progress table |
 | Stats | one row per unit; `Crop Harvested on DD-MM-YYYY` = harvested in that period only; `Totals` row |
 | Pivot | pivot table: one row per unit, columns = total crop and harvested in each period (tick more fields in the list on the right) |
+| Field data | only with a field survey (question 5b): one row per field id, see below |
 | Chart data (hidden) | the numbers of the charts |
+
+**Field data sheet.** Give the field survey at question 5b (flags: `--fields survey.shp`). Each field id is one row:
+its id, its survey columns (zone, variety, planting date, ...), the boundary units it lies in (when the boundary is
+another layer), its survey area, the crop mapped in it, the same per-report columns as `Stats`, the totals and %,
+and three more columns:
+
+| Column | Rule |
+|---|---|
+| `Harvest Status` | P = harvested % rounded to a whole percent. No crop = `No Sugarcane Detected`; P = 0 `Not Harvested`; 1 to 99 `Being Harvested`; 100 `Harvested` |
+| `Harvest Start Date` | the first report from which P stays at 1 or more |
+| `Harvest Completion Date` | the first report from which P stays at 100 |
+
+Every survey field is a row, also fields without crop. Crop outside every field is the row
+`(outside the field survey)`: this is normal (the map finds cane the survey misses). The next reports use the same
+layer, id and columns without questions. Check `Field data check` in the result: it must say `OK`.
 
 - 81 + other codes = remaining, 82 = harvested.
 - A later report may be **cumulative** (made on the whole crop area; its 82 = everything harvested so far) or
@@ -296,6 +315,15 @@ Messages:
 | `ERROR: ... the unit must stay the same` / `projection must stay the same` / `levels must stay the same` | a setting differs from the previous workbook | use the same setting |
 | `ERROR: ... this workbook was not written by this tool or its hidden data sheet was removed` | wrong file, or its hidden sheet is gone | give the workbook Tool 3 wrote |
 | `ERROR: the output ... is open in another program` | the workbook is open in Excel | close it, or use another name |
+| `NOTE: field survey: ... field ids are drawn as several polygons ...` | one field is several polygons; it is one row (areas summed, attributes of the largest polygon) | check the ids with different attributes, if any |
+| `NOTE: field survey: ... polygon(s) ... no field id ...` | polygons without id; together one row `(no value)` | fill the ids in the survey if it matters |
+| `ERROR: cannot tell which column of the field survey layer ... holds the field id` | flag mode: no clear id column, or several | add `--field-id COLUMN` |
+| `WARNING: the previous workbook has no field data: the sheet 'Field data' starts with this report ...` | the field survey was given in the middle of the season; earlier per-field values are unknown | nothing; for the whole season, make the workbooks again from the first report with the field survey |
+| `ERROR: the previous workbook has the sheet 'Field data', made from ... but that file is not found any more` | the field survey file was moved or deleted | give it again with `--fields` (question mode asks for its new place) |
+| `WARNING: the field survey layer is not the same file as for the previous report ...` | the survey was changed or replaced | check it is the right layer; fields are matched by their id |
+| `WARNING: ... field id(s) of the previous workbook ... not in the field survey layer any more` | ids removed from the survey; their rows stay with the status `Not in the field survey` | check the survey |
+| `ERROR: the previous workbook has no field data and this report is incremental ...` | the field sheet cannot start in the middle of a season of incremental reports | make the workbooks again from the first report with the field survey, or run without it |
+| `WARNING: ... field(s) of the field survey hold(s) more crop ... than their own area` | report polygons overlap inside those fields | clean the report |
 
 Result block: `Area check` must say `OK` (the table holds the whole report). `Rows written` = units in the table. When some units of the boundary layer have no crop in the report, the first run asks `Keep the units without crop as rows with zeros?`. Enter (yes) = every unit is a row, so the count equals the boundary layer (use this for a field survey, where the rows must match the survey). `n` = only units with crop. Units without crop are not harvested fields: no crop was mapped there. Later reports follow the choice of the first one.
 
@@ -307,5 +335,9 @@ One file per level, or their folder (no `--levels` needed):
 ```
 python harvest_stats_excel.py --boundary D:\data\region.shp D:\data\province.shp D:\data\district.shp --report C:\work\report1.shp --unit rai
 python harvest_stats_excel.py --boundary D:\data\levels --report C:\work\report1.shp
+```
+With the field survey (the id column and columns are optional; the tool finds them when it can):
+```
+python harvest_stats_excel.py --boundary D:\data\levels --fields D:\data\survey.shp --field-id field_id --report C:\work\report1.shp
 ```
 `--no-pivot` leaves the pivot table out (if Excel refuses it).

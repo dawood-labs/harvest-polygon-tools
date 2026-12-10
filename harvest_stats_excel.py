@@ -18,6 +18,10 @@ Inputs
              report before; its 82 is the harvest since then). The tool tells them apart by the area.
   PREVIOUS : the workbook this tool wrote for the report before (optional). Its history is read from a
              very hidden sheet, so old reports are never recomputed.
+  FIELDS   : the field survey layer (optional). The workbook then has one more sheet, 'Field data': one row per
+             field id with the field's attributes, its areas per report, a harvest status and the dates the
+             harvest started and was completed. The id column and the columns are found (or given); a later
+             report of the season uses the layer stored in the previous workbook.
 Steps
   1. Both layers are read (dirty shapes are repaired, NOTE lines say what was done) and projected to the
      chosen projected CRS (default: UTM zone of the report). Boundary polygons that overlap: the first
@@ -37,8 +41,10 @@ Run without arguments (or with --ask) for questions; every answer is also a flag
         [--level-titles "Title 1,Title 2"] [--date 2026-01-12] [--previous last_stats.xlsx]
         [--class-field predicted] [--unit acres|hectares|rai|m2|km2] [--utm 47N | EPSG:32647]
         [--allow-non-utm] [--out stats.xlsx] [--no-pivot] [--boundary-layer NAME] [--report-layer NAME]
+        [--fields survey.shp] [--fields-layer NAME] [--field-id COLUMN] [--field-columns a,b,c]
 """
 import argparse
+import copy
 import datetime as dt
 import hashlib
 import json
@@ -74,7 +80,7 @@ import pyogrio.raw  # noqa: E402
 import pyproj  # noqa: E402
 import shapely  # noqa: E402
 from shapely import STRtree  # noqa: E402
-from openpyxl.cell.cell import ILLEGAL_CHARACTERS_RE  # noqa: E402
+from openpyxl.cell.cell import ILLEGAL_CHARACTERS_RE, Cell  # noqa: E402
 from openpyxl.chart import BarChart, DoughnutChart, LineChart, Reference  # noqa: E402
 from openpyxl.chart.label import DataLabelList  # noqa: E402
 from openpyxl.chart.shapes import GraphicalProperties  # noqa: E402
@@ -348,20 +354,7 @@ def boundary_units(path, fields, area_crs, workers=1, notes=None, assume_crs=Non
     parts, prow, data, _ = read_polygons(path, fields, area_crs, "boundary", assume_crs, workers, notes)
     n = len(data[0]) if len(data) else 0
     cols = [np.asarray(c, dtype=object) for c in data]
-    first, merged = {}, {}
-
-    def one(v):                                          # 'North', 'North ' and 'north' are one unit
-        v = norm_value(v)
-        if not isinstance(v, str):
-            return v
-        t = " ".join(v.split())
-        if not t:
-            return None
-        known = first.setdefault(t.casefold(), t)
-        if known != t or t != v:
-            merged.setdefault(known, set()).add(v)
-        return known
-    keys = [tuple(one(c[i]) for c in cols) for i in range(n)]
+    keys, merged = row_keys(cols, n)
     if len(fields) >= 2 and n >= 2:
         filled = [sum(v is not None for v in k) for k in keys]
         used = [f for j, f in enumerate(fields) if any(k[j] is not None for k in keys)]
@@ -381,17 +374,48 @@ def boundary_units(path, fields, area_crs, workers=1, notes=None, assume_crs=Non
                     f"); they are shown as '{NO_VALUE}'. Check the boundary layer if this is not meant.")
             print(f"NOTE: {note}")
             notes.append(note)
+    twin_note(merged, notes, "boundary", "level value", "unit")
+    uniq = {}
+    unit_of_row = np.array([uniq.setdefault(k, len(uniq)) for k in keys], dtype=np.int64)
+    unit_keys = list(uniq)
+    parts, prow, overlap = first_wins(parts, prow, workers)
+    return parts, unit_of_row[prow], unit_keys, overlap, n
+
+
+def row_keys(cols, n):
+    """The key of every row (a tuple of its values in `cols`) and the texts merged: 'North', 'North ' and
+    'north' are one value, written as it comes first. Returns (keys, {kept text: set of other spellings})."""
+    first, merged = {}, {}
+
+    def one(v):
+        v = norm_value(v)
+        if not isinstance(v, str):
+            return v
+        t = " ".join(v.split())
+        if not t:
+            return None
+        known = first.setdefault(t.casefold(), t)
+        if known != t or t != v:
+            merged.setdefault(known, set()).add(v)
+        return known
+    return [tuple(one(c[i]) for c in cols) for i in range(n)], merged
+
+
+def twin_note(merged, notes, what, value_word, unit_word):
+    """One NOTE when values were written in more than one way (upper / lower case, spaces)."""
     twins = {k: v for k, v in merged.items() if len({x.strip() for x in v} | {k}) > 1}
     if twins and notes is not None:
         k = sorted(twins, key=str)[0]
         other = sorted(x.strip() for x in twins[k] if x.strip() != k)[0]
-        note = (f"boundary: {pc.plural(len(twins), 'level value')} written in more than one way (upper / lower "
-                f"case), e.g. '{k}' and '{other}'; each is treated as one unit, named as it is written first.")
+        note = (f"{what}: {pc.plural(len(twins), value_word)} written in more than one way (upper / lower "
+                f"case), e.g. '{k}' and '{other}'; each is treated as one {unit_word}, named as it is written first.")
         print(f"NOTE: {note}")
         notes.append(note)
-    uniq = {}
-    unit_of_row = np.array([uniq.setdefault(k, len(uniq)) for k in keys], dtype=np.int64)
-    unit_keys = list(uniq)
+
+
+def first_wins(parts, prow, workers=1):
+    """Polygons that overlap: the first polygon in file order keeps the shared part (parts are in row order).
+    Returns (parts, row of each part, area cut away in m2)."""
     overlap = 0.0
     if len(parts) > 1:
         pairs = pc._real_overlaps(parts, pc.NOISE_M2, workers=workers)
@@ -412,7 +436,7 @@ def boundary_units(path, fields, area_crs, workers=1, notes=None, assume_crs=Non
             sel = (shapely.get_type_id(p3) == 3) & ~shapely.is_empty(p3)
             sel[sel] = shapely.area(p3[sel]) > 0
             parts, prow = p3[sel], prow[ok][i2][i3][sel]
-    return parts, unit_of_row[prow], unit_keys, overlap, n
+    return parts, prow, overlap
 
 
 # ---------------------------------------------------------------- boundary from several layers (one per level)
@@ -493,8 +517,10 @@ def _filled(col):
     return ok
 
 
-def _read_layer(path, layer, geometry=True):
-    """Everything of one layer: {'wkb' (None without geometry), 'fields', 'cols', 'crs', 'n'}."""
+def _read_layer(path, layer, geometry=True, what="boundary", dates_as_text=False):
+    """Everything of one layer: {'wkb' (None without geometry), 'fields', 'cols', 'crs', 'n'}.
+    dates_as_text=True: when a date field stops the read, the date fields are read as text (kept) instead of
+    being left out."""
     try:
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
@@ -502,22 +528,28 @@ def _read_layer(path, layer, geometry=True):
                 meta, _, wkb, data = pyogrio.raw.read(str(path), layer=layer, read_geometry=geometry)
             except Exception:
                 # a date field with a date that does not exist (e.g. year 0) stops the read of the whole table:
-                # read the layer again without its date fields (a date is never the name of a unit)
+                # read the layer again without its date fields (a date is never the name of a unit), or with the
+                # dates as text when the date fields are wanted (the field survey)
                 info = pyogrio.read_info(str(path), layer=layer)
                 keep = [str(f) for f, t in zip(info.get("fields", []), info.get("dtypes", []))
                         if not str(t).startswith("datetime")]
                 if len(keep) == len(info.get("fields", [])):
                     raise
-                meta, _, wkb, data = pyogrio.raw.read(str(path), layer=layer, read_geometry=geometry, columns=keep)
+                if dates_as_text:
+                    meta, _, wkb, data = pyogrio.raw.read(str(path), layer=layer, read_geometry=geometry,
+                                                          datetime_as_string=True)
+                else:
+                    meta, _, wkb, data = pyogrio.raw.read(str(path), layer=layer, read_geometry=geometry,
+                                                          columns=keep)
             n = len(wkb) if geometry else (len(data[0]) if len(data) else
                                            int(pyogrio.read_info(str(path), layer=layer).get("features") or 0))
     except Exception as e:
-        raise UserError(f"cannot read the boundary file {Path(path).name} ({str(e).splitlines()[0][:200]}). "
+        raise UserError(f"cannot read the {what} file {Path(path).name} ({str(e).splitlines()[0][:200]}). "
                         f"{pc.FORMAT_HINT}")
     fields = [str(x) for x in meta.get("fields", [])]
     crs = meta.get("crs") or ("EPSG:4326" if pc.is_geojson(path) else None)
     return {"wkb": wkb, "fields": fields, "cols": dict(zip(fields, data)),
-            "crs": crs, "n": n}
+            "dtypes": dict(zip(fields, (str(t) for t in meta.get("dtypes", [])))), "crs": crs, "n": n}
 
 
 def _looks_like_report(path, layer, class_field=None):
@@ -1204,6 +1236,281 @@ def assign_areas(crop, codes, bparts, bunit, n_units, n_codes, workers=1):
     return inside, outside
 
 
+# ---------------------------------------------------------------- the field survey (the sheet 'Field data')
+# Optional input: the field survey layer. Every field id is one row of the sheet 'Field data', with the attributes
+# of the field, the areas per report, the harvest status and the dates the harvest started and was completed.
+FIELD_SHEET = "Field data"
+F_OUTSIDE = "(outside the field survey)"
+ST_NONE, ST_NOT, ST_BEING, ST_DONE = "No Sugarcane Detected", "Not Harvested", "Being Harvested", "Harvested"
+ST_GONE = "Not in the field survey"         # an id of the earlier reports that the layer no longer holds
+STATUSES = (ST_DONE, ST_BEING, ST_NOT, ST_NONE, ST_GONE)
+FIELD_FORMAT_VERSION = 2                  # data format of a workbook that holds field data (1 = without)
+# columns that GIS programs add by themselves; they are not carried into the sheet unless asked for
+GIS_LEFTOVERS = {"layer", "path", "shape_leng", "shape_le_1", "shape_length", "shape_area", "shape_ar_1",
+                 "st_area_sh", "st_length_", "st_area(shape)", "st_length(shape)", "objectid", "objectid_1",
+                 "fid", "ogc_fid", "orig_fid"}
+
+
+def _name_words(name):
+    """'field_id', 'FieldID', 'cane ID' -> {'field', 'id'} ..."""
+    s = re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", str(name))
+    return {w.casefold() for w in re.split(r"[\W_]+", s) if w}
+
+
+def _col_texts(src, f):
+    """_texts of a column of a layer, computed once per column."""
+    cache = src.setdefault("_texts", {})
+    if f not in cache:
+        cache[f] = _texts(src["cols"][f])
+    return cache[f]
+
+
+def _texts(col):
+    """The values of a column as texts for comparing columns ('' = no value)."""
+    out = []
+    for v in np.asarray(col, dtype=object).tolist():
+        v = norm_value(v)
+        out.append("" if v is None else str(v).strip())
+    return out
+
+
+def field_columns_info(src):
+    """{field: (values filled, distinct values)} of a layer read by _read_layer."""
+    out = {}
+    cache = src.setdefault("_info", {})
+    for f in src["fields"]:
+        if f not in cache:
+            t = [x for x in _col_texts(src, f) if x]
+            cache[f] = (len(t), len(set(t)))
+        out[f] = cache[f]
+    return out
+
+
+def pick_field_id(src):
+    """The column that holds the field id, when it is clear: (column or None, candidates).
+    Candidates are columns named like an id (a word 'id' in the name, e.g. field_id) or 'name', filled in at least
+    80 % of the polygons and with at least as many different values as half the polygons. Candidates holding the
+    same values count as one (an id-named one is taken first, then the first in file order). Without such a column:
+    the only column whose values are all filled and all different."""
+    n = src["n"]
+    info = field_columns_info(src)
+    named = [f for f in src["fields"] if f.casefold() not in GIS_LEFTOVERS
+             and ("id" in _name_words(f) or f.strip().casefold() == "name")]
+    cand = [f for f in named if n and info[f][0] >= 0.8 * n and info[f][1] >= 0.5 * n]
+    if not cand:
+        cand = [f for f in src["fields"] if f.casefold() not in GIS_LEFTOVERS and n and info[f] == (n, n)]
+    groups = {}
+    for f in cand:
+        groups.setdefault(tuple(_col_texts(src, f)), []).append(f)
+    if len(groups) != 1:
+        return None, cand
+    same = next(iter(groups.values()))
+    best = [f for f in same if "id" in _name_words(f)] or same
+    return best[0], cand
+
+
+def default_field_columns(src, id_col):
+    """The attribute columns carried into the sheet by default: every column with at least one value, in file
+    order, without the id column, GIS leftovers and columns that hold exactly the values of the id column.
+    Returns (columns, {reason: [columns left out]})."""
+    info = field_columns_info(src)
+    idt = _col_texts(src, id_col) if id_col in src["cols"] else None
+    cols, out = [], {"empty": [], "made by GIS programs": [], "the same as the id": []}
+    for f in src["fields"]:
+        if f == id_col:
+            continue
+        if not info[f][0]:
+            out["empty"].append(f)
+        elif f.casefold() in GIS_LEFTOVERS:
+            out["made by GIS programs"].append(f)
+        elif idt is not None and _col_texts(src, f) == idt:
+            out["the same as the id"].append(f)
+        else:
+            cols.append(f)
+    return cols, {k: v for k, v in out.items() if v}
+
+
+def resolve_field_id(src, given, name):
+    """The id column: the one given (any case), else the one found by pick_field_id; UserError when unclear."""
+    if given:
+        if given in src["fields"]:
+            return given
+        low = [f for f in src["fields"] if f.casefold() == str(given).casefold()]
+        if len(low) == 1:
+            return low[0]
+        raise UserError(f"the field survey layer {name} has no column '{given}'; its columns: "
+                        + (", ".join(src["fields"]) or "none"))
+    got, cand = pick_field_id(src)
+    if got is None:
+        why = (f"several columns could be the field id ({', '.join(cand)})" if cand else
+               "no column is clearly the field id (named like an id and different for every field)")
+        raise UserError(f"cannot tell which column of the field survey layer {name} holds the field id: {why}. "
+                        f"Give it with --field-id COLUMN (its columns: {', '.join(src['fields']) or 'none'}).")
+    return got
+
+
+def resolve_field_columns(src, given, id_col, name):
+    """The columns carried into the sheet: the list given (names in any case), else the default list."""
+    if given is None:
+        return default_field_columns(src, id_col)[0]
+    out = []
+    for g in given:
+        g = str(g).strip()
+        if not g:
+            continue
+        hit = [f for f in src["fields"] if f == g] or [f for f in src["fields"] if f.casefold() == g.casefold()]
+        if len(hit) != 1:
+            raise UserError(f"the field survey layer {name} has no column '{g}'; its columns: "
+                            + ", ".join(src["fields"]))
+        if hit[0] != id_col and hit[0] not in out:
+            out.append(hit[0])
+    return out
+
+
+DATE_TEXT = re.compile(r"(\d{4})[-/](\d{2})[-/](\d{2})(?:[T ].*)?$")
+
+
+def attr_value(v, is_date):
+    """A value of a carried column as written in a cell: a date field gives a date (an impossible date: empty)."""
+    if is_date:
+        if v is None:
+            return None
+        if isinstance(v, np.datetime64):
+            if np.isnat(v):
+                return None
+            return v.astype("datetime64[D]").item()
+        m = DATE_TEXT.match(str(v).strip())
+        if m:
+            try:
+                return dt.date(*(int(x) for x in m.groups()))
+            except ValueError:
+                return None
+        return None
+    v = norm_value(v)
+    return clean_text(v) if isinstance(v, str) else v
+
+
+def read_field_layer(path, layer=None):
+    """The field survey layer, read once (geometry and every column); a date that does not exist does not stop
+    the read (the date columns are then read as text)."""
+    return _read_layer(path, layer, True, "field survey", dates_as_text=True)
+
+
+def prepare_fields(src, id_col, columns, area_crs, workers=1, notes=None, assume_crs=None):
+    """The fields ready for the assignment of the crop: one unit per field id.
+    Returns {'ids' (a tuple (id,) per field), 'parts', 'punit' (field of each part), 'survey' (m2 per field, every
+    overlap counted once), 'attrs' (the carried values of each field, from its largest polygon), 'columns',
+    'id_col', 'n', 'multi', 'multi_diff', 'no_id', 'overlap' (m2)}."""
+    name = src.get("name") or "field survey"
+    g, bad = pc.from_wkb_safe(src["wkb"])
+    lcrs = src["crs"] or assume_crs
+    if lcrs is None:
+        raise UserError(f"the field survey layer {name} has no coordinate system (.prj missing)")
+    keep = ~shapely.is_missing(g)
+    keep[keep] = ~shapely.is_empty(g[keep])
+    if keep.any() and pyproj.CRS(lcrs) != area_crs:
+        g = g.copy()
+        g[keep] = pc.project_geoms(g[keep], lcrs, area_crs, workers)
+    rep = {"unreadable": bad} if bad else {}
+    parts, prow = pc.clean_polygons(g, workers, rep)
+    note = pc.input_note("field survey", rep)
+    if note and notes is not None:
+        print(f"NOTE: {note}")
+        notes.append(note)
+    n = src["n"]
+    keys, merged = row_keys([np.asarray(src["cols"][id_col], dtype=object)], n)
+    twin_note(merged, notes, "field survey", "field id", "field")
+    uniq = {}
+    unit_of_row = np.array([uniq.setdefault(k, len(uniq)) for k in keys], dtype=np.int64)
+    ids = list(uniq)
+    n_ids = len(ids)
+    row_area = np.bincount(prow, weights=shapely.area(parts), minlength=n) if len(parts) else np.zeros(n)
+    parts, prow, overlap = first_wins(parts, prow, workers)
+    punit = unit_of_row[prow]
+    survey = np.bincount(punit, weights=shapely.area(parts), minlength=n_ids) if len(parts) else np.zeros(n_ids)
+    # the attributes of a field drawn as several polygons: those of its largest polygon (first in file order on a tie)
+    order = np.lexsort((-row_area, unit_of_row))
+    head = order[np.r_[True, unit_of_row[order][1:] != unit_of_row[order][:-1]]] if n else order
+    rep_row = np.zeros(n_ids, dtype=np.int64)
+    rep_row[unit_of_row[head]] = head
+    count = np.bincount(unit_of_row, minlength=n_ids)
+    multi = count > 1
+    differ = np.zeros(n_ids, dtype=bool)
+    attrs = []
+    for f in columns:
+        col = np.asarray(src["cols"][f], dtype=object)
+        is_date = src.get("dtypes", {}).get(f, "").startswith("datetime")
+        attrs.append([attr_value(col[r], is_date) for r in rep_row])
+        if multi.any():
+            rows = np.flatnonzero(multi[unit_of_row])
+            allt = _col_texts(src, f)
+            texts = [allt[i] for i in rows]
+            code = {}
+            c = np.array([code.setdefault(t, len(code)) for t in texts], dtype=np.int64)
+            pair = np.unique(unit_of_row[rows] * (len(code) + 1) + c)
+            differ |= np.bincount(pair // (len(code) + 1), minlength=n_ids) > 1
+    no_id = int(sum(1 for k in keys if k[0] is None))
+    return {"ids": ids, "parts": parts, "punit": punit, "survey": survey,
+            "attrs": [list(r) for r in zip(*attrs)] if attrs else [[] for _ in ids], "columns": list(columns),
+            "id_col": id_col, "n": n, "multi": int(multi.sum()), "multi_polygons": int(count[multi].sum()),
+            "multi_diff": int((differ & multi).sum()), "no_id": no_id, "overlap": overlap, "crs": lcrs}
+
+
+def field_notes(fl, unit, notes):
+    """The NOTE lines on the field survey: fields drawn as several polygons, polygons without id, overlaps."""
+    out = []
+    if fl["multi"]:
+        out.append(f"field survey: {pc.plural(fl['multi'], 'field id')} {'is' if fl['multi'] == 1 else 'are'} drawn "
+                   f"as several polygons ({fl['multi_polygons']:,} polygons); each id is one row (areas summed, "
+                   f"overlaps counted once) with the attributes of its largest polygon. "
+                   + (f"{fl['multi_diff']:,} of these ids {'has' if fl['multi_diff'] == 1 else 'have'} "
+                      f"different attribute values in their polygons."
+                      if fl["multi_diff"] else "Their polygons have the same attribute values."))
+    if fl["no_id"]:
+        out.append(f"field survey: {pc.plural(fl['no_id'], 'polygon')} {'has' if fl['no_id'] == 1 else 'have'} no "
+                   f"field id; together they are the row '{NO_VALUE}'.")
+    if round(fl["overlap"] / unit.m2, unit.decimals) > 0:           # (only when it shows in the unit)
+        out.append(f"field survey: polygons overlap each other ({pc.area_text(fl['overlap'] / unit.m2, unit)} "
+                   f"{unit.text} in all); the shared part is counted once, for the polygon that comes first in the "
+                   f"file.")
+    for n in out:
+        print(f"NOTE: {n}")
+        notes.append(n)
+
+
+def pct_round(part, whole):
+    """A share as a whole percent, rounded half up (as Excel's ROUND does); None without a whole."""
+    if whole <= 0:
+        return None
+    return int(math.floor(round(100.0 * part / whole, 9) + 0.5))        # (round(..., 9): 99.4999999 is 99.5)
+
+
+def field_status(tab, key, eps):
+    """(status, start date, completion date) of one field from its history in `tab` (a Table3).
+    P = harvested % rounded to a whole percent. No crop on the last report -> 'No Sugarcane Detected'; P = 0 ->
+    'Not Harvested'; 1..99 -> 'Being Harvested'; 100 -> 'Harvested'. Start = the first report from which P stays
+    at 1 or more up to the last report; completion = the first report from which P stays at 100. So the status
+    and the two dates never contradict each other (a start date only when the harvest has started, a completion
+    date only when the field is harvested)."""
+    ps = []
+    for d in tab.dates:
+        t = tab.at(key, d)
+        ps.append(pct_round(tab.at(key, d, HARVEST), t) if t >= eps else None)
+    last = ps[-1]
+    if last is None:
+        return ST_NONE, None, None
+    status = ST_NOT if last <= 0 else ST_DONE if last >= 100 else ST_BEING
+
+    def since(ok):
+        i = len(ps)
+        while i > 0 and ps[i - 1] is not None and ok(ps[i - 1]):
+            i -= 1
+        return dt.date.fromisoformat(tab.dates[i]) if i < len(ps) else None
+    start = since(lambda p: p >= 1) if status in (ST_BEING, ST_DONE) else None
+    done = since(lambda p: p >= 100) if status == ST_DONE else None
+    return status, start, done
+
+
 PARTS_ENV = "HARVEST_STATS_PARTS"          # force the number of parts the report is read in (tests)
 NEED_FACTOR = {".geojson": 8.0, ".json": 8.0}      # memory needed at once = file size x factor ...
 NEED_FACTOR_DEFAULT = 12.0                         # ... measured: a 133 MB shapefile peaks at 1.4 GB
@@ -1287,13 +1594,23 @@ def overlap_inside(crop, workers=1):
 
 
 def compute_report(boundary, fields, report, class_field, area_crs, unit, workers=1, notes=None, assume=None,
-                   code_map=None):
+                   code_map=None, fl=None):
     """Areas of the report per unit and code, in the unit. Returns dict with values {key: {code: area}},
     outside {code: area}, totals {code: area}, codes (as found in the file), counts. The report is read in
-    as many parts as the free memory asks for (plan_parts); the areas of the parts are added up."""
+    as many parts as the free memory asks for (plan_parts); the areas of the parts are added up.
+    fl = the fields (prepare_fields), optional: the same crop polygons are then also assigned to the fields
+    (fvalues {(id,): {code: area}}, foutside {code: area}); with fl['want_levels'] every field also gets the
+    boundary unit holding the largest share of its area (fl['units'])."""
     pc.tick("reading the boundary layer")
     bparts, bunit, keys, overlap_m2, nfeat = boundary_units(boundary, fields, area_crs, workers, notes,
                                                             assume.get("boundary") if assume else None)
+    n_f = len(fl["ids"]) if fl is not None else 0
+    finside, foutside = np.zeros((n_f, 0)), np.zeros(0)
+    if fl is not None and fl.get("want_levels"):
+        pc.tick("finding the boundary unit of every field")
+        sh = parent_shares({"parts": fl["parts"], "prow": fl["punit"], "n": n_f},
+                           {"parts": bparts, "prow": bunit, "n": len(keys)}, workers)
+        fl["units"] = [keys[b] if b >= 0 else None for b in sh["best"]]
     pc.tick(f"reading the report ({Path(report).name})")
     try:
         n_rows = int(pc.vector_info(report).get("features") or 0)
@@ -1331,6 +1648,9 @@ def compute_report(boundary, fields, report, class_field, area_crs, unit, worker
             inside = np.hstack([inside, np.zeros((len(keys), len(new)))])
             outside = np.concatenate([outside, np.zeros(len(new))])
             totals = np.concatenate([totals, np.zeros(len(new))])
+            if fl is not None:
+                finside = np.hstack([finside, np.zeros((n_f, len(new)))])
+                foutside = np.concatenate([foutside, np.zeros(len(new))])
         codes = np.array([cidx[row_codes[r]] for r in crow], dtype=np.int64) if len(crow) else np.zeros(0, np.int64)
         keep, d_same, d_other = drop_copies(crop, codes)
         dup_same += d_same
@@ -1345,6 +1665,10 @@ def compute_report(boundary, fields, report, class_field, area_crs, unit, worker
         ins, out = assign_areas(crop, codes, bparts, bunit, len(keys), len(found), workers)
         inside += ins
         outside += out
+        if fl is not None:
+            fi, fo = assign_areas(crop, codes, fl["parts"], fl["punit"], n_f, len(found), workers)
+            finside += fi
+            foutside += fo
         if len(crop):
             np.add.at(totals, codes, shapely.area(crop))
         n_crop += int(len(crop))
@@ -1363,7 +1687,16 @@ def compute_report(boundary, fields, report, class_field, area_crs, unit, worker
     for u, k in enumerate(keys):
         if inside[u].any():
             values[k] = {c: float(inside[u, i]) * f for i, c in enumerate(found) if inside[u, i] != 0}
-    return {"values": values, "outside": {c: float(outside[i]) * f for i, c in enumerate(found) if outside[i] != 0},
+    fextra = {}
+    if fl is not None:
+        finside, foutside = finside[:, order], foutside[order]
+        fvalues = {}
+        for u in np.flatnonzero(finside.any(axis=1)):
+            fvalues[fl["ids"][u]] = {c: float(finside[u, i]) * f for i, c in enumerate(found) if finside[u, i] != 0}
+        fextra = {"fvalues": fvalues,
+                  "foutside": {c: float(foutside[i]) * f for i, c in enumerate(found) if foutside[i] != 0}}
+    return {**fextra, "values": values,
+            "outside": {c: float(outside[i]) * f for i, c in enumerate(found) if outside[i] != 0},
             "totals": {c: float(totals[i]) * f for i, c in enumerate(found)}, "codes": found,
             "n_crop": n_crop, "n_features": nfeat, "n_keys": len(keys), "all_keys": keys,
             "overlap": overlap_m2 * f, "parts": n_parts, "dup_same": dup_same * f, "dup_other": dup_other * f, "shared": shared * f,
@@ -1390,22 +1723,59 @@ def checksum(lines):
     return h.hexdigest()
 
 
-def write_data_sheet(wb, meta, values):
+FIELD_TAG = "field"          # first item of a field line in the checksum (a unit line has none)
+
+
+def _field_lines(fvalues):
+    """Sorted lines of the per-field numbers: ONE line per field, all its dates and classes as JSON (exact repr
+    texts). A season of many reports and 100,000 fields stays far below Excel's 1,048,576 rows."""
+    lines = []
+    for key, by_date in fvalues.items():
+        kj = json.dumps(OUTSIDE_KEY if key == OUTSIDE_KEY else list(key), ensure_ascii=True)
+        body = {d: {c: repr(float(a)) for c, a in by_code.items()} for d, by_code in by_date.items()}
+        lines.append((kj, json.dumps(body, ensure_ascii=True, sort_keys=True)))
+    lines.sort()
+    return lines
+
+
+def write_data_sheet(wb, meta, values, fvalues=None):
+    """The very hidden sheet: meta rows, the per-unit numbers ('v' rows) and, with a field survey, the per-field
+    numbers ('f' rows, after a 'fielddata' row). One checksum covers both; without field data the sheet is
+    exactly what it was before field data existed (data format 1)."""
     ws = wb.create_sheet(DATA_SHEET)
     ws.sheet_state = "veryHidden"
     lines = _data_lines(values)
-    meta = dict(meta, rows=len(lines), checksum=checksum(lines))
-    ws.append([TOOL, str(FORMAT_VERSION), "machine-readable copy for the next run; do not edit"])
+    flines = _field_lines(fvalues) if fvalues is not None else None
+    version = FORMAT_VERSION
+    meta = dict(meta, rows=len(lines))
+    if flines is not None:
+        version = FIELD_FORMAT_VERSION
+        meta.update(field_rows=len(flines), format_version=version)
+        meta["checksum"] = checksum(lines + [(FIELD_TAG, *t) for t in flines])
+    else:
+        meta["checksum"] = checksum(lines)
+    ws.append([TOOL, str(version), "machine-readable copy for the next run; do not edit"])
     for k in sorted(meta):
         ws.append(["meta", k, json.dumps(meta[k], ensure_ascii=True, sort_keys=True)])
     ws.append(["data", "key", "date", "code", "area"])
     for t in lines:              # text only (keys are JSON, areas repr): exact, never a formula
         ws.append(["v", *t])
+    if flines is not None:
+        ws.append(["fielddata", "key", "areas by date and class"])
+        for t in flines:
+            ws.append(["f", *t])
     return ws
 
 
 def read_previous(path):
     """The history stored in a workbook of this tool: (meta, values {key: {date: {code: area}}}, labels)."""
+    meta, values, labels, _ = read_previous_all(path)
+    return meta, values, labels
+
+
+def read_previous_all(path):
+    """Like read_previous, plus the per-field history ({(id,): {date: {code: area}}}; None when the workbook
+    holds no field data)."""
     p = Path(path)
     if not p.is_file():
         raise UserError(f"previous workbook not found: {p}")
@@ -1424,32 +1794,53 @@ def read_previous(path):
             if head[0] != TOOL:
                 raise ValueError("unknown first row")
             version = int(head[1])
-            meta, lines, data = {}, [], False
+            meta, lines, flines, data, fdata = {}, [], [], False, False
             for r in rows:
                 r = tuple(r) + (None,) * 5
                 if r[0] == "meta" and not data:
                     meta[str(r[1])] = json.loads(r[2])
-                elif r[0] == "data":
+                elif r[0] == "data" and not fdata:
                     data = True
-                elif r[0] == "v" and data:
+                elif r[0] == "v" and data and not fdata:
                     lines.append((str(r[1]), str(r[2]), str(r[3]), str(r[4])))
+                elif r[0] == "fielddata" and data:
+                    fdata = True
+                elif r[0] == "f" and fdata:
+                    flines.append((str(r[1]), str(r[2])))
                 elif r[0] is None and r[1] is None:
                     continue
                 else:
                     raise ValueError("unexpected row")
-            if version > FORMAT_VERSION:
+            if version > FIELD_FORMAT_VERSION:
                 raise UserError(f"{p.name} was written by a newer version of this tool (data format {version}); "
                                 f"use the newer tool")
             if meta.get("tool") != TOOL or meta.get("rows") != len(lines):
                 raise ValueError("row count")
-            if checksum(sorted(lines)) != meta.get("checksum"):
+            has_fields = "field_rows" in meta or fdata
+            if has_fields and (meta.get("field_rows") != len(flines) or not meta.get("fields")):
+                raise ValueError("field row count")
+            every = sorted(lines) + ([(FIELD_TAG, *t) for t in sorted(flines)] if has_fields else [])
+            if checksum(every) != meta.get("checksum"):
                 raise ValueError("checksum")
-            values = {}
-            for kj, d, c, a in lines:
-                k = json.loads(kj)
-                key = OUTSIDE_KEY if k == OUTSIDE_KEY else tuple(k)
-                dt.date.fromisoformat(d)
-                values.setdefault(key, {}).setdefault(d, {})[c] = float(a)
+
+            def parse(rows_):
+                out = {}
+                for kj, d, c, a in rows_:
+                    k = json.loads(kj)
+                    key = OUTSIDE_KEY if k == OUTSIDE_KEY else tuple(k)
+                    dt.date.fromisoformat(d)
+                    out.setdefault(key, {}).setdefault(d, {})[c] = float(a)
+                return out
+            values = parse(lines)
+            fvalues = None
+            if has_fields:
+                fvalues = {}
+                for kj, body in flines:
+                    k = json.loads(kj)
+                    key = OUTSIDE_KEY if k == OUTSIDE_KEY else tuple(k)
+                    for d, by_code in json.loads(body).items():
+                        dt.date.fromisoformat(d)
+                        fvalues.setdefault(key, {})[d] = {c: float(a) for c, a in by_code.items()}
             for k in ("unit", "crs", "levels", "reports"):
                 if k not in meta:
                     raise ValueError(f"missing {k}")
@@ -1461,7 +1852,7 @@ def read_previous(path):
         labels = read_labels(wb, meta)
     finally:
         wb.close()
-    return meta, values, labels
+    return meta, values, labels, fvalues
 
 
 def read_labels(wb, meta):
@@ -1899,6 +2290,153 @@ def column_roles(tab, n):
     return set(neg), {c + 2, c + 3}
 
 
+# ---------------------------------------------------------------- the sheet 'Field data'
+DATE_FMT = "dd-mm-yyyy"
+
+
+def _sum_nums(a, b):
+    return {"total": a["total"] + b["total"], "cum": [x + y for x, y in zip(a["cum"], b["cum"])],
+            "period": [x + y for x, y in zip(a["period"], b["period"])],
+            "other": {c: a["other"][c] + b["other"][c] for c in a["other"]},
+            "harvested": a["harvested"] + b["harvested"], "remaining": a["remaining"] + b["remaining"]}
+
+
+def field_sheet(fs, unit):
+    """Header, rows, totals row and column kinds of the sheet 'Field data', and the facts for the result block.
+    fs = {'tab' (Table3 of the per-field history), 'id_col', 'columns', 'attrs' {key: values}, 'level_titles'
+    (None when the boundary is the field layer itself), 'units' {key: boundary key}, 'survey' {key: area}}."""
+    tab = fs["tab"]
+    eps = 0.5 * 10 ** -unit.decimals
+    lt = fs.get("level_titles") or []
+    head, _ = tab.header_texts([fs["id_col"]])
+    per_report = head[2:-4]
+    header = unique_headers([fs["id_col"]] + list(fs["columns"]) + list(lt) + ["Survey Area", "Crop Area in Field"]
+                            + per_report + head[-4:] + ["Harvest Status", "Harvest Start Date",
+                                                       "Harvest Completion Date"])
+    n_text = 1 + len(fs["columns"]) + len(lt)
+    kinds = (["text"] * n_text + ["area"] * (2 + len(per_report) + 2) + ["pct", "pct"]
+             + ["status", "date", "date"])
+    neg = set()
+    c = n_text + 3                                    # 1-based column of the first 'Crop Harvested on'
+    for d in tab.dates:
+        neg.add(c)
+        c += 1 + len(tab.other[d])
+    keys = [k for k in tab.keys if k != OUTSIDE_KEY]
+    rows, counts = [], {s: 0 for s in STATUSES}
+    nd = len(tab.dates)
+    total = {"total": 0.0, "cum": [0.0] * nd, "period": [0.0] * nd, "harvested": 0.0, "remaining": 0.0,
+             "other": {(c, d): 0.0 for d in tab.dates for c in tab.other[d]}}
+    survey_total = 0.0
+    no_attr = [None] * len(fs["columns"])
+    for k in keys:
+        nums = tab.numbers(k)
+        total = _sum_nums(total, nums)
+        status, start, done = field_status(tab, k, eps) if k not in fs.get("gone", ()) else (ST_GONE, None, None)
+        counts[status] += 1
+        s = fs["survey"].get(k)
+        survey_total += s or 0.0
+        unit_key = fs.get("units", {}).get(k)
+        levels = ([shown(v) for v in unit_key] if unit_key is not None else [NO_VALUE] * len(lt)) if lt else []
+        vals = tab.row_values(nums)
+        rows.append([shown(k[0])] + list(fs["attrs"].get(k, no_attr)) + levels + [s] + vals + [status, start, done])
+    onums = tab.numbers(OUTSIDE_KEY)
+    total = _sum_nums(total, onums)
+    rows.append([F_OUTSIDE] + no_attr + [None] * len(lt) + [None] + tab.row_values(onums) + [None, None, None])
+    trow = ["Totals"] + [None] * (n_text - 1) + [survey_total] + tab.row_values(total) + [None, None, None]
+    facts = {"fields": len(keys), "no_crop": counts[ST_NONE], "status": counts, "rows": len(rows),
+             "crop_in_fields": total["total"] - onums["total"], "outside": onums["total"],
+             "sheet_total": total["total"]}
+    return header, rows, trow, kinds, neg, facts
+
+
+def write_field_sheet(ws, fs, unit):
+    """The sheet 'Field data': note lines, then one table (frozen header and id column, autofilter)."""
+    header, rows, trow, kinds, neg, facts = field_sheet(fs, unit)
+    tab = fs["tab"]
+    last = dmy(tab.dates[-1])
+    lines = [f"All areas in {unit.text}. Report date {last}. One row per field id of the field survey layer "
+             f"{fs['name']} (column {fs['id_col']}), also the fields without crop.",
+             "Harvest status: P = total harvested % rounded to a whole percent (other classes, e.g. cloud, count as "
+             f"not harvested). No crop in the field = '{ST_NONE}'; P = 0: '{ST_NOT}'; P = 1 to 99: '{ST_BEING}'; "
+             f"P = 100: '{ST_DONE}'.",
+             "Harvest start date = the first report from which P stays at 1 or more; harvest completion date = the "
+             "first report from which P stays at 100. Empty until then.",
+             f"Crop the map finds outside every field of the survey is the row '{F_OUTSIDE}'."]
+    if fs.get("late_start"):
+        lines.append(fs["late_start"])
+    for i, t in enumerate(lines, 1):
+        put(ws, i, 1, t, font=font(10, italic=True, color=C_INK2))
+    hr = len(lines) + 1
+    white_bold = font(10, True, "FFFFFF")
+    head_fill = fill(C_HEAD)
+    for c, h in enumerate(header, 1):
+        put(ws, hr, c, h, font=white_bold, fill=head_fill, border=B_BOTTOM_MED,
+            alignment=Alignment(horizontal="left" if kinds[c - 1] == "text" else "center", vertical="center",
+                                wrap_text=True))
+    ws.row_dimensions[hr].height = 45
+    fmt = {"area": area_format(unit), "pct": PCT, "date": DATE_FMT}
+    nd = unit.decimals
+    styles = {}
+
+    def style(number_format, banded, negative):
+        """A ready style of a body cell (font, border, fill, number format), built once and copied into every
+        cell: about four times faster than setting the parts cell by cell."""
+        k = (number_format, banded, negative)
+        if k not in styles:
+            tmp = Cell(ws)
+            tmp.font = font(10, True, C_NEG_INK) if negative else font(10)
+            tmp.border = B_BOTTOM_THIN
+            if negative:
+                tmp.fill = fill(C_NEG_FILL)
+            elif banded:
+                tmp.fill = fill(C_BAND)
+            if number_format:
+                tmp.number_format = number_format
+            styles[k] = tmp._style
+        return copy.copy(styles[k])
+    col_fmt = [fmt.get(k) for k in kinds]
+    r = hr
+    for i, cells in enumerate(rows):
+        r += 1
+        banded = bool(i % 2)
+        for c, v in enumerate(cells, 1):
+            nf = col_fmt[c - 1]
+            if v is None:
+                cell = ws.cell(row=r, column=c)
+            else:
+                if isinstance(v, str):
+                    v = ILLEGAL_CHARACTERS_RE.sub("", v)
+                cell = ws.cell(row=r, column=c, value=v)
+                if isinstance(v, str):
+                    cell.data_type = "s"
+                elif nf is None and isinstance(v, (dt.date, dt.datetime)):
+                    nf = DATE_FMT
+            cell._style = style(nf, banded, c in neg and isinstance(v, float) and round(v, nd) < 0)
+    r += 1
+    for c, v in enumerate(trow, 1):
+        cell = put(ws, r, c, v, font=font(10, True), fill=fill(C_TOTAL), border=B_TOP_BOTTOM_MED)
+        if kinds[c - 1] in fmt:
+            cell.number_format = fmt[kinds[c - 1]]
+    sample = rows[:2000]
+    for c, h in enumerate(header, 1):
+        k = kinds[c - 1]
+        if k == "text":
+            longest = max([len(str(x[c - 1])) for x in sample if x[c - 1] is not None] + [len("Totals"), 8])
+            w = min(max(longest + 2, min(len(h), 18) + 2), 45)
+        else:
+            w = {"pct": 16, "status": 22, "date": 13}.get(k, 17)
+        ws.column_dimensions[get_column_letter(c)].width = w
+    ws.freeze_panes = ws.cell(row=hr + 1, column=2)
+    ws.auto_filter.ref = f"A{hr}:{get_column_letter(len(header))}{r - 1}"
+    ws.page_setup.orientation = "landscape"
+    ws.page_setup.fitToWidth = 1
+    ws.page_setup.fitToHeight = 0
+    ws.sheet_properties.pageSetUpPr.fitToPage = True
+    ws.print_title_rows = f"{hr}:{hr}"
+    ws.sheet_view.showGridLines = False
+    return dict(facts, header_row=hr, header=header)
+
+
 # ---------------------------------------------------------------- charts
 def chart_text(size=900, bold=False, color=C_INK2):
     cp = CharacterProperties(latin=DFont(typeface=FONT), sz=size, b=bold, solidFill=color)
@@ -1983,8 +2521,11 @@ def place(ws, chart, x_px, row, w_px, h_px, widths):
 
 
 # ---------------------------------------------------------------- the workbook
-def build_workbook(tab, levels, unit, area_crs, meta, report_info, previous_name, pivot=True):
-    """The whole workbook (openpyxl Workbook) and facts for the result block."""
+def build_workbook(tab, levels, unit, area_crs, meta, report_info, previous_name, pivot=True, fs=None,
+                   fvalues=None):
+    """The whole workbook (openpyxl Workbook) and facts for the result block. fs = the field sheet (see
+    field_sheet) or None: then the workbook is exactly as without a field survey. fvalues = per-field history kept
+    in the hidden sheet without writing the field sheet (workbook_from_saved)."""
     wb = openpyxl.Workbook()
     titles = [lv["title"] for lv in levels]
     last = tab.dates[-1]
@@ -2005,6 +2546,11 @@ def build_workbook(tab, levels, unit, area_crs, meta, report_info, previous_name
     facts["rows"] = len(rows)
     meta["code_columns"] = {"sheet": "Stats", "row": hr, "columns": code_cols, "all_headers": header}
 
+    # ---- Field data (only with a field survey)
+    if fs is not None:
+        pc.tick(f"writing the sheet '{FIELD_SHEET}'")
+        facts["fields"] = write_field_sheet(wb.create_sheet(FIELD_SHEET), fs, unit)
+
     # ---- Pivot
     pv = wb.create_sheet("Pivot")
     pv.sheet_view.showGridLines = False
@@ -2018,7 +2564,7 @@ def build_workbook(tab, levels, unit, area_crs, meta, report_info, previous_name
     cd.sheet_state = "hidden"            # the charts need their numbers in cells; nobody has to look at them
     write_dashboard(dash, cd, dashboard_results(tab, titles, unit, area_crs, report_info, previous_name))
 
-    write_data_sheet(wb, meta, tab.values)
+    write_data_sheet(wb, meta, tab.values, fs["tab"].values if fs is not None else fvalues)
     wb.properties.title = f"Harvest statistics {dmy(last)}"
     wb.properties.subject = f"Harvest statistics per boundary unit, report date {dmy(last)}, areas in {uname}"
     wb.properties.creator = None
@@ -2027,6 +2573,8 @@ def build_workbook(tab, levels, unit, area_crs, meta, report_info, previous_name
     for ws in wb.worksheets:
         ws.sheet_view.tabSelected = ws.title == "Dashboard"
     return wb, facts
+
+
 
 
 PIVOT_TOP = 7                 # sheet row of the pivot's header (rows above it: title and how to read it)
@@ -2667,8 +3215,9 @@ def write_dashboard(dash, cd, res):
 
 def workbook_from_saved(src, pivot=True):
     """Rebuild the whole workbook from the hidden data of a workbook this tool wrote (no overlay, seconds).
-    Returns (workbook, facts). For quick work on the layout: save the result under another name."""
-    meta, values, read_lab = read_previous(src)
+    Returns (workbook, facts). For quick work on the layout: save the result under another name. The sheet
+    'Field data' is not rebuilt (it needs the field survey layer); its numbers stay in the hidden sheet."""
+    meta, values, read_lab, fvalues = read_previous_all(src)
     unit = pc.get_unit(meta["unit"])
     labels = merge_labels(meta.get("labels"), read_lab)
     tab = Table3(values, meta["reports"], meta["levels"], labels, unit)
@@ -2676,9 +3225,10 @@ def workbook_from_saved(src, pivot=True):
     last = max(meta["reports"], key=lambda r: r["date"])
     info = {"report": (last.get("file") or {}).get("name", "?"), "boundary": (meta.get("boundary") or {}).get("name", "?")}
     meta = dict(meta)
-    for k in ("rows", "checksum"):
+    for k in ("rows", "checksum", "field_rows"):
         meta.pop(k, None)
-    return build_workbook(tab, meta["levels"], unit, pyproj.CRS(meta["crs"]), meta, info, None, pivot)
+    return build_workbook(tab, meta["levels"], unit, pyproj.CRS(meta["crs"]), meta, info, None, pivot,
+                          fvalues=fvalues)
 
 
 # ---------------------------------------------------------------- output
@@ -2861,16 +3411,92 @@ def detect_kind(now_tot, prev_tot, prev_harv, eps):
     return kind, max(cum, inc) >= 0.9 * told, facts
 
 
+def setup_fields(fields, fields_layer, field_id, field_columns, prev_meta, boundary_file, report, rcrs, rb, area_crs,
+                 workers, notes, warns, unit):
+    """The field survey of this run: (fields ready for the assignment, the meta stored for the next report), or
+    (None, None) without a field survey. A season that has the sheet 'Field data' goes on with the layer, id column
+    and columns stored in the previous workbook; the sheet is never dropped without a word. boundary_file = the
+    boundary when it is one file: a field survey that is that same layer gets no level columns."""
+    pf = (prev_meta or {}).get("fields")
+    if fields is None and pf:
+        stored = Path(pf.get("path") or "")
+        if not pf.get("path") or not stored.is_file():
+            raise UserError(
+                f"the previous workbook has the sheet '{FIELD_SHEET}', made from the field survey layer "
+                f"{(pf.get('file') or {}).get('name', '?')}, but that file is not found any more at {pf.get('path')}. "
+                f"Give the field survey layer with --fields (its new place), so the sheet goes on.")
+        fields = stored.resolve()
+        fields_layer = fields_layer or pf.get("layer")
+        pc.choose_layer(fields, fields_layer, "field survey", "--fields-layer")
+        n = f"the field survey layer of the previous workbook is used for the sheet '{FIELD_SHEET}': {fields.name}."
+        print(f"NOTE: {n}")
+        notes.append(n)
+    if fields is None:
+        return None, None
+    name = Path(fields).name
+    if pf:
+        if field_id and str(field_id).casefold() != str(pf["id"]).casefold():
+            raise UserError(f"the previous workbook keeps the fields by the id column {pf['id']}; this run asks for "
+                            f"{field_id}. The id column must stay the same for the whole season (the history of every "
+                            f"field is kept under its id); leave --field-id out or give {pf['id']}.")
+        field_id = pf["id"]
+        old, sig = pf.get("file") or {}, file_sig(fields)
+        if old.get("name") != sig.get("name") or old.get("size") != sig.get("size"):
+            warn(warns, f"the field survey layer is not the same file as for the previous report (then "
+                        f"{old.get('name', '?')}, {old.get('size', '?')} bytes; now {sig.get('name')}, "
+                        f"{sig.get('size')} bytes): it was changed or replaced. The fields are matched by their id "
+                        f"({field_id}); a field id that is new gets zeros for the earlier reports, and a field id that "
+                        f"is gone keeps its row with its earlier numbers. Check that this is the right layer.")
+        elif old.get("mtime") != sig.get("mtime"):
+            n = (f"the field survey layer {name} has another date than for the previous report (same name and size); "
+                 f"it is used as it is now.")
+            print(f"NOTE: {n}")
+            notes.append(n)
+    pc.tick(f"reading the field survey layer ({name})")
+    src = read_field_layer(fields, pc.layer_kw(fields).get("layer"))
+    src["name"] = name
+    id_col = resolve_field_id(src, field_id, name)
+    if pf and field_columns is None:
+        stored_cols = pf.get("columns") or []
+        field_columns = [c for c in stored_cols if c in src["fields"]]
+        lost = [c for c in stored_cols if c not in src["fields"]]
+        if lost:
+            warn(warns, f"the field survey layer has no column {', '.join(lost)} any more; "
+                        f"{'it is' if len(lost) == 1 else 'they are'} left out of the sheet '{FIELD_SHEET}'.")
+    columns = resolve_field_columns(src, field_columns, id_col, name)
+    lcrs = src["crs"] or rcrs
+    fb = layer_bounds(fields)
+    if not src["crs"]:
+        n = f"the field survey layer has no coordinate system; it is taken to be {pc.crs_label(lcrs)} like the report."
+        print(f"NOTE: {n}")
+        notes.append(n)
+    pc.check_degrees("field survey layer", name, lcrs, fb, declared=bool(src["crs"]))
+    if rb is not None and fb is not None:
+        pc.check_same_place("report", Path(report).name, rcrs, rb, "field survey layer", name, lcrs, fb)
+    fl = prepare_fields(src, id_col, columns, area_crs, workers, notes, assume_crs=lcrs)
+    field_notes(fl, unit, notes)
+    same = boundary_file is not None and Path(fields).resolve() == Path(boundary_file).resolve() and \
+        pc.layer_kw(fields).get("layer") == pc.layer_kw(boundary_file).get("layer")
+    fl["want_levels"] = not same
+    fl["name"] = name
+    fmeta = {"path": str(fields), "file": file_sig(fields), "layer": pc.layer_kw(fields).get("layer"), "id": id_col,
+             "columns": columns}
+    return fl, fmeta
+
+
 def run(boundary, levels, report, date, out, previous=None, utm=None, unit=None, class_field=None,
         allow_non_utm=False, pivot=True, boundary_layer=None, report_layer=None, workers=None,
         class_names=None, code_map=None, report_kind="auto", confirm_kind=None, empty_units=None,
-        confirm_empty=None, level_titles=None):
+        confirm_empty=None, level_titles=None, fields=None, fields_layer=None, field_id=None, field_columns=None):
     """boundary = one layer, or several files (one per level), a folder, or one file of stacked layers (a list of
     paths, or a text with several paths); levels = [{'field': name, 'title': title}] from the largest unit
     inwards (with several boundary files it may be empty: found automatically; see plan_boundary);
     date = 'YYYY-MM-DD'; class_names = {code: name} for the codes other than 81 / 82 (a name replaces the code in
     the headers); report_kind = 'auto', 'cumulative' or 'incremental' (see detect_kind); confirm_kind(kind, sure,
-    facts) -> kind lets question mode ask the user; level_titles = column titles of levels found automatically."""
+    facts) -> kind lets question mode ask the user; level_titles = column titles of levels found automatically.
+    fields = the field survey layer for the sheet 'Field data' (optional; a later report of a season that has the
+    sheet goes on with the layer stored in the previous workbook); field_id = its id column (default: found, see
+    pick_field_id); field_columns = the columns carried into the sheet (default: default_field_columns)."""
     if empty_units not in (None, "keep", "drop"):
         raise UserError("empty units must be keep or drop")
     if report_kind not in ("auto",) + KINDS:
@@ -2900,6 +3526,9 @@ def run(boundary, levels, report, date, out, previous=None, utm=None, unit=None,
         checks.insert(0, (b_paths[0], "boundary", boundary_layer, "--boundary-layer"))
     elif boundary_layer:
         raise UserError("--boundary-layer works only with one boundary file")
+    if fields:
+        fields = Path(fields).resolve()
+        checks.append((fields, "field survey", fields_layer, "--fields-layer"))
     for p, what, lay, flag in checks:
         if not p.is_file():
             raise UserError(f"{what} file not found: {p}")
@@ -2972,12 +3601,12 @@ def run(boundary, levels, report, date, out, previous=None, utm=None, unit=None,
         if assume.get("boundary"):
             assume.pop("boundary")
 
-    prev_meta, prev_values, labels = None, {}, {}
+    prev_meta, prev_values, labels, prev_fvalues = None, {}, {}, None
     if previous:
         if previous == out:
             notes.append(f"the new workbook replaces the previous one ({out.name}); its history is carried over.")
             print(f"NOTE: {notes[-1]}")
-        prev_meta, prev_values, read_lab = read_previous(previous)
+        prev_meta, prev_values, read_lab, prev_fvalues = read_previous_all(previous)
         if plan is not None and all(lv["title"] == lv["field"] for lv in levels):     # titles of the season
             old = {x["field"]: x.get("title") for x in prev_meta["levels"]}
             levels = [dict(lv, title=old.get(lv["field"]) or lv["title"]) for lv in levels]
@@ -3009,6 +3638,11 @@ def run(boundary, levels, report, date, out, previous=None, utm=None, unit=None,
                 print(f"NOTE: {n}")
                 notes.append(n)
 
+    fl, fmeta = setup_fields(fields, fields_layer, field_id, field_columns, prev_meta, b_paths[0] if single else None,
+                             report, rcrs or bcrs, rb, area_crs, workers, notes, warns, unit)
+    if fl is not None:
+        fl["prev"] = prev_fvalues
+
     info = {"boundary": str(boundary), "report": str(report), "out": str(out), "date": date,
             "boundary_sources": [str(p) for p in b_paths] if plan is not None else None,
             "previous": str(previous) if previous else None, "utm": crs_text(area_crs), "unit": unit.key,
@@ -3016,11 +3650,14 @@ def run(boundary, levels, report, date, out, previous=None, utm=None, unit=None,
             "boundary_layer": pc.layer_kw(boundary).get("layer"), "report_layer": pc.layer_kw(report).get("layer"),
             "allow_non_utm": bool(allow_non_utm), "started": time.strftime("%Y-%m-%d %H:%M:%S"),
             "status": "running", "pid": os.getpid()}
+    if fmeta:
+        info.update(fields=fmeta["path"], fields_layer=fmeta["layer"], field_id=fmeta["id"],
+                    field_columns=fmeta["columns"])
     save_last_run(info)
     try:
         res = _run(boundary, levels, report, date, out, previous, area_crs, unit, class_field, pivot, workers,
                    prev_meta, prev_values, labels, notes, warns, assume, t0, code_map, report_kind, confirm_kind,
-                   empty_units, confirm_empty, sources)
+                   empty_units, confirm_empty, sources, fl, fmeta)
     except KeyboardInterrupt:
         save_last_run(dict(info, status="interrupted"))
         raise
@@ -3033,14 +3670,14 @@ def run(boundary, levels, report, date, out, previous=None, utm=None, unit=None,
 
 def _run(boundary, levels, report, date, out, previous, area_crs, unit, class_field, pivot, workers,
          prev_meta, prev_values, labels, notes, warns, assume, t0, code_map=None, report_kind="auto",
-         confirm_kind=None, empty_units=None, confirm_empty=None, sources=None):
+         confirm_kind=None, empty_units=None, confirm_empty=None, sources=None, fl=None, fmeta=None):
     fields = [lv["field"] for lv in levels]
     code_map = dict(code_map or {})
     if code_map:
         n = f"{code_map_text(code_map)} (as chosen for this season)."
         print(f"NOTE: {n}")
         notes.append(n)
-    rep = compute_report(boundary, fields, report, class_field, area_crs, unit, workers, notes, assume, code_map)
+    rep = compute_report(boundary, fields, report, class_field, area_crs, unit, workers, notes, assume, code_map, fl)
     if not rep["n_crop"]:
         raise UserError(f"the report {report.name} holds no polygon with an area: nothing to count.")
     if not rep["values"]:
@@ -3193,6 +3830,9 @@ def _run(boundary, levels, report, date, out, previous, area_crs, unit, class_fi
     if empty_units == "drop":
         tab = Table3(values, reports, levels, labels, unit, rep["all_keys"], keep_empty=False)
     tab.levels_titles = [lv["title"] for lv in levels]
+    fs = None
+    if fl is not None:
+        fs = field_history(fl, fmeta, rep, prev_meta, reports, date, kind, labels, levels, unit, warns, notes)
     outside_now = sum(values.get(OUTSIDE_KEY, {}).get(date, {}).values())    # with what was carried over
     if tab.outside:
         n = (f"{pc.area_text(outside_now, unit)} {unit.text} of crop lie outside every boundary polygon in this "
@@ -3221,9 +3861,11 @@ def _run(boundary, levels, report, date, out, previous, area_crs, unit, class_fi
             "code_map": code_map, "empty_units": empty_units, "written": time.strftime("%Y-%m-%d %H:%M:%S")}
     if sources:
         meta["boundary_sources"] = sources              # the files the joined boundary was made from
+    if fs is not None:
+        meta["fields"] = dict(fmeta, first_date=fs["first_date"])
     wb, facts = build_workbook(tab, levels, unit, area_crs, meta,
                                {"report": report.name, "boundary": boundary.name},
-                               previous.name if previous else None, pivot)
+                               previous.name if previous else None, pivot, fs)
     written, note = save_atomic(wb, out)
     if note:
         warn(warns, note)
@@ -3240,8 +3882,127 @@ def _run(boundary, levels, report, date, out, previous, area_crs, unit, class_fi
            "outside": outside_now, "warnings": warns, "notes": notes, "dates": tab.dates, "facts": facts,
            "values": values, "codes": rep["codes"], "unit": unit.key,
            "joined": str(boundary) if sources else None}
+    if fs is not None:
+        ff = facts["fields"]
+        f_expected = file_total + fs["carried"]
+        f_diff = ff["sheet_total"] - f_expected
+        tol_f = lambda x: max(CHECK_TOL_REL * abs(x), 10 ** -unit.decimals)          # noqa: E731
+        # an independent check: the fields and the boundary units are two different overlays and two different
+        # histories; on every report date of the sheet they must give the same totals per class
+        cross = []
+        for d in fs["tab"].dates:
+            a, b = {}, {}
+            for v in fs["values"].values():
+                for c, x in v.get(d, {}).items():
+                    a[c] = a.get(c, 0.0) + x
+            for v in values.values():
+                for c, x in v.get(d, {}).items():
+                    b[c] = b.get(c, 0.0) + x
+            bad = [c for c in set(a) | set(b) if abs(a.get(c, 0.0) - b.get(c, 0.0)) > tol_f(b.get(c, 0.0))]
+            if bad:
+                cross.append((d, bad))
+        neg_out = [c for c, x in rep["foutside"].items() if x < -10 ** -unit.decimals]
+        survey_total = sum(fs["survey"].values())
+        ok_f = abs(f_diff) <= tol_f(f_expected) and not cross and not neg_out and not fs["too_much"]
+        if cross:
+            warn(warns, f"the sheet '{FIELD_SHEET}' and the sheet 'Stats' do not give the same totals on "
+                        + ", ".join(f"{dmy(d)} (class {', '.join(c)})" for d, c in cross) + ". Please report this.")
+        if neg_out:
+            warn(warns, f"the crop outside every field came out below zero (class {', '.join(neg_out)}): polygons of "
+                        f"the field survey overlap and the crop there is counted twice. Clean the field survey.")
+        res["fields"] = dict(ff, expected=f_expected, carried=fs["carried"], name=fs["name"], id_col=fs["id_col"],
+                             columns=fs["columns"], first_date=fs["first_date"], too_much=fs["too_much"],
+                             cross_ok=not cross, survey_total=survey_total, check_ok=ok_f)
     print_result(tab, res, unit, area_crs, written, previous, levels, time.time() - t0, rep)
     return res
+
+
+def id_match_key(key):
+    """The form of a field id used to find its history: 101, 101.0 and '101' are one id, and so are 'FA' and 'fa'
+    (a layer saved again in another format, or in another order, keeps the history of its fields)."""
+    if key == OUTSIDE_KEY:
+        return key
+    v = key[0]
+    return None if v is None else code_text(v).casefold()
+
+
+def field_history(fl, fmeta, rep, prev_meta, reports, date, kind, labels, levels, unit, warns, notes):
+    """The per-field history with this report added (the same rules as for the units of the table: an incremental
+    report adds the harvest of the earlier reports of every field) and everything the sheet 'Field data' needs."""
+    fprev = fl.get("prev")
+    if fprev:
+        # the history is kept under the id as it is written now (id_match_key)
+        now_ids = {id_match_key(k): k for k in fl["ids"]}
+        moved = {}
+        for k in list(fprev):
+            new_k = now_ids.get(id_match_key(k))
+            if new_k is not None and new_k != k:
+                moved[new_k] = fprev.pop(k)
+        for k, v in moved.items():
+            fprev.setdefault(k, {}).update(v)
+    pd_ = max(r["date"] for r in reports if r["date"] != date) if prev_meta else None
+    now = {k: dict(v) for k, v in rep["fvalues"].items()}
+    if rep["foutside"]:
+        now[OUTSIDE_KEY] = dict(rep["foutside"])
+    crop_now = {k: sum(v.values()) for k, v in now.items()}
+    carried = 0.0
+    if fprev is not None and kind == "incremental":
+        for k, v in fprev.items():
+            before = v.get(pd_, {}).get(HARVEST, 0.0)
+            if before:
+                row = now.setdefault(k, {})
+                row[HARVEST] = row.get(HARVEST, 0.0) + before
+                carried += before
+    values = {k: dict(v) for k, v in (fprev or {}).items()}
+    for k, v in now.items():
+        values.setdefault(k, {})[date] = v
+    first_date = (prev_meta.get("fields") or {}).get("first_date") if fprev is not None else date
+    late = None
+    if prev_meta and fprev is None:
+        n_before = len([r for r in reports if r["date"] < date])
+        late = (f"The previous workbook had no field data, so this sheet starts with the report of {dmy(date)}: the "
+                f"per-field values of the {pc.plural(n_before, 'report')} before it are not known. The harvest start "
+                f"and completion dates are found from {dmy(date)} on, and the first 'Crop Harvested' column holds all "
+                f"the harvest up to {dmy(date)}.")
+        extra = ""
+        if kind == "incremental":
+            raise UserError(
+                f"the previous workbook has no field data and this report is incremental (it covers only the cane "
+                f"that was remaining on {dmy(pd_)}). The harvest of the earlier reports cannot be given to the "
+                f"fields, so every field's crop, status and dates would be wrong. Make the workbooks again from the "
+                f"first report of the season with the field survey (--fields), or run this report without it.")
+        warn(warns, f"the previous workbook has no field data: the sheet '{FIELD_SHEET}' starts with this report "
+                    f"({dmy(date)}). The per-field values of the earlier reports are not known, so the harvest start "
+                    f"and completion dates are found from this report on." + extra)
+    ids = fl["ids"]
+    idset = set(ids)
+    gone = [k for k in values if k != OUTSIDE_KEY and k not in idset]
+    if gone:
+        warn(warns, f"{pc.plural(len(gone), 'field id')} of the previous workbook {'is' if len(gone) == 1 else 'are'} "
+                    f"not in the field survey layer any more; {'its row is' if len(gone) == 1 else 'their rows are'} "
+                    f"kept (the earlier report columns as they were, nothing in this report) with the status "
+                    f"'{ST_GONE}' and no dates: " + ", ".join(str(shown(k[0])) for k in sorted(
+                        gone, key=row_sort_key)[:10]) + (f" and {len(gone) - 10} more" if len(gone) > 10 else ""))
+    freports = [r for r in reports if r["date"] >= first_date]
+    ftab = Table3(values, freports, [{"field": fl["id_col"], "title": fl["id_col"]}], labels, unit, ids,
+                  keep_empty=True)
+    f = 1.0 / unit.m2
+    survey = {k: float(a) * f for k, a in zip(ids, fl["survey"])}
+    tol = max(10 ** -unit.decimals, 0.0)
+    too_much = [k for k in ids if crop_now.get(k, 0.0) - survey[k] > max(tol, 1e-4 * survey[k])]
+    if too_much:
+        warn(warns, f"{pc.plural(len(too_much), 'field')} of the field survey "
+                    f"{'holds' if len(too_much) == 1 else 'hold'} more crop in this report than "
+                    "their own area (e.g. " + ", ".join(str(shown(k[0])) for k in too_much[:5]) + "): polygons of the "
+                    "report overlap each other there and are counted twice. Clean the report.")
+    units = {}
+    if fl.get("want_levels"):
+        units = {k: u for k, u in zip(ids, fl["units"])}
+    return {"tab": ftab, "values": values, "id_col": fl["id_col"], "columns": fl["columns"], "gone": set(gone),
+            "attrs": dict(zip(ids, fl["attrs"])), "survey": survey, "units": units,
+            "level_titles": [lv["title"] for lv in levels] if fl.get("want_levels") else None,
+            "name": fl["name"], "late_start": late, "first_date": first_date, "carried": carried,
+            "too_much": len(too_much)}
 
 
 def key_name(k, levels):
@@ -3321,9 +4082,37 @@ def print_result(tab, res, unit, area_crs, written, previous, levels, seconds, r
         files.append((f"  Previous : {previous}",))
     if not res["facts"].get("pivot"):
         files.append(("  Pivot    : left out (--no-pivot); the plain cross-table is on the Pivot sheet",))
-    sections = [("", table), ("Area check (the table must hold the whole report)", check),
-                ("Rows", rows), ("Warnings", warn_rows), ("Settings used", settings), ("Files", files),
-                ("", [(f"Time     : {seconds:.1f} s",)])]
+    sections = [("", table), ("Area check (the table must hold the whole report)", check)]
+    fd = res.get("fields")
+    if fd:
+        fexp = fd["expected"]
+        fdiff = fd["sheet_total"] - fexp
+        fpct = 100 * fdiff / fexp if fexp else 0.0
+        fcheck = [("  Crop in the fields (all field rows)", a(fd["crop_in_fields"])),
+                  (f"  + crop outside every field (row '{F_OUTSIDE}')", a(fd["outside"])),
+                  ("  = Field data total", a(fd["sheet_total"])),
+                  ("  Report total (all polygons)", a(res["file_total"]))]
+        if fd["carried"]:
+            fcheck += [("  + harvested before this report (carried over)", a(fd["carried"])),
+                       ("  = whole crop", a(fexp))]
+        fcheck.append(("  Difference", a(fdiff), f"({abs(fpct):.4f} %)"))
+        fcheck.append(("  Same totals as 'Stats' on every report date", "", "OK" if fd["cross_ok"] else "CHECK"))
+        fcheck.append(("  Fields holding more crop than their own area", f"{fd['too_much']:,}",
+                       "OK" if not fd["too_much"] else "CHECK"))
+        fcheck.append(("  Field data check", "", "OK" if fd["check_ok"] else "CHECK"))
+        if not fd["check_ok"]:
+            fcheck.extend(pc.wrap_rows("WARNING: the Field data check failed (see the warnings above)."))
+        st = fd["status"]
+        fcheck += [("  Fields (field ids of the survey)", f"{fd['fields']:,}"),
+                   ("  of which without crop", f"{fd['no_crop']:,}")]
+        fcheck += [(f"  {s}", f"{st[s]:,}") for s in STATUSES]
+        if fd["first_date"] != tab.dates[0]:
+            fcheck.extend(pc.wrap_rows(f"The field values start with the report of {dmy(fd['first_date'])}."))
+        sections.append((f"Field data check (the sheet '{FIELD_SHEET}' must hold the whole report)", fcheck))
+        settings.append((f"  Fields      : {fd['name']} (id column {fd['id_col']}, "
+                         f"{pc.plural(len(fd['columns']), 'column')} carried)",))
+    sections += [("Rows", rows), ("Warnings", warn_rows), ("Settings used", settings), ("Files", files),
+                 ("", [(f"Time     : {seconds:.1f} s",)])]
     pc.print_result_block("RESULT", sections)
 
 
@@ -3695,6 +4484,8 @@ def interactive(defaults):
                     lv["title"] = t
         break
 
+    fset = ask_fields(defaults, prev_meta, edit)
+
     code_map = ask_code_map(report, class_field, (prev_meta or {}).get("code_map"),
                             defaults.get("code_map") if edit else None)
     class_names = ask_class_names(report, class_field, previous, defaults.get("class_names") if edit else None,
@@ -3771,6 +4562,10 @@ def interactive(defaults):
     for c, name in class_names.items():
         print(f"  class {c:<6}: " + (f"named '{name}'" if name != c else "keeps its code as the name"))
     print(f"  previous    : {previous if previous else 'none (first report)'}")
+    if fset["fields"]:
+        print(f"  fields      : {fset['fields']} (id column {fset['field_id']}"
+              + (f"; {pc.plural(len(fset['field_columns']), 'column')} carried)" if fset["field_columns"] is not None
+                 else "; columns as in the previous workbook)"))
     print(f"  projection  : {utm.name} (EPSG:{utm.to_epsg()})")
     print(f"  unit        : {unit.text}")
     print(f"  output      : {out}")
@@ -3782,10 +4577,124 @@ def interactive(defaults):
         raise pc.EditAnswers(dict(edit=True, boundary=paths_text(boundary), report=str(report), levels=levels,
                                   utm=crs_text(utm), unit=unit.key, class_field=class_field, date=date,
                                   previous=str(previous) if previous else None, class_names=class_names,
-                                  out_edit=str(out), code_map=code_map))
+                                  out_edit=str(out), code_map=code_map,
+                                  fields=str(fset["fields"]) if fset["fields"] else "",
+                                  fields_layer=fset["fields_layer"],
+                                  field_id=fset["field_id"], field_columns=fset["field_columns"]))
     return dict(boundary=boundary, levels=levels, report=report, date=date, out=out, previous=previous, utm=utm,
                 unit=unit, class_field=class_field, allow_non_utm=allow, boundary_layer=b_layer, report_layer=r_layer,
-                class_names=class_names, code_map=code_map)
+                class_names=class_names, code_map=code_map, **fset)
+
+
+def _fields_check(a):
+    """The answer to the field survey question: a vector file, or 0 / - for none."""
+    if a.strip() in ("0", "-"):
+        return "", None
+    return pc._file_check(pc.VECTOR_EXTS, "field survey layer")(a)
+
+
+def ask_field_choice(path, layer, given_id=None, given_cols=None):
+    """Question mode, after the field survey layer: the id column (asked only when it is not clear) and the columns
+    carried into the sheet (one line, one question). Returns (id column, columns)."""
+    src = _read_layer(path, layer, False, "field survey", dates_as_text=True)
+    names = src["fields"]
+    if not names:
+        raise UserError(f"the field survey layer {Path(path).name} has no attribute columns (a field id is needed)")
+    got, cand = pick_field_id(src)
+    if given_id in names:
+        got = given_id
+    if got is not None and given_id in (None, got):
+        print(f"   Field id column: {got}")
+        id_col = got
+    else:
+        print("   The tool cannot tell which column holds the field id"
+              + (f" ({', '.join(cand)} could all be it)" if cand else "") + ". Columns:")
+        for line in field_list_lines(source_fields(src)):
+            print(line)
+
+        def check(a):
+            a = a.strip()
+            if a.isdigit() and 1 <= int(a) <= len(names):
+                return names[int(a) - 1], None
+            low = [x for x in names if x.casefold() == a.casefold()]
+            if len(low) == 1:
+                return low[0], None
+            return None, f"Type a number from 1 to {len(names)} or a column name."
+        id_col = pc.ask_text("   Column with the field id", given_id if given_id in names else None, check)
+    if given_cols is not None and all(c in names for c in given_cols):
+        cols = [c for c in given_cols if c != id_col]
+        out = {}
+    else:
+        cols, out = default_field_columns(src, id_col)
+    print(f"   Columns carried into the sheet ({len(cols)}): {', '.join(cols) if cols else 'none'}")
+    if out:
+        print("   Left out: " + "; ".join(f"{', '.join(v)} ({k})" for k, v in out.items()))
+
+    def drop(a):
+        words = [w.strip() for w in a.split(",") if w.strip()]
+        if not words:
+            return cols, None
+        gone = []
+        for w in words:
+            hit = [c for c in cols if c == w] or [c for c in cols if c.casefold() == w.casefold()]
+            if len(hit) != 1:
+                return None, f"{w} is not in the list. Type names from the list, comma separated, or press Enter."
+            gone.append(hit[0])
+        return [c for c in cols if c not in gone], None
+    raw = pc._input("   Enter = keep these, or type the names to leave out (comma separated): ")
+    while True:
+        val, hint = drop(raw)
+        if hint is None:
+            return id_col, val
+        print(f"   {hint}")
+        raw = pc._input("   Enter = keep these, or type the names to leave out (comma separated): ")
+
+
+def ask_fields(defaults, prev_meta, edit=False):
+    """Question mode: the field survey layer for the sheet 'Field data'. One question (Enter = none), then the id
+    column only when it is not clear and the columns in one line. A season that has the sheet goes on with its layer
+    without a question; when that file is gone, its new place is asked."""
+    none = {"fields": None, "fields_layer": None, "field_id": None, "field_columns": None}
+    pf = (prev_meta or {}).get("fields")
+    if pf:
+        stored = Path(pf.get("path") or "")
+        if pf.get("path") and stored.is_file():
+            print(f"   Field survey layer (from the previous workbook): {stored}")
+            return {"fields": stored, "fields_layer": pf.get("layer"), "field_id": pf["id"],
+                    "field_columns": None}
+        print(f"   The previous workbook has the sheet '{FIELD_SHEET}', made from the field survey layer "
+              f"{(pf.get('file') or {}).get('name', '?')}, but that file is not found any more at {pf.get('path')}.")
+        path = pc.ask_text("   Field survey layer (its new place)", None, pc._file_check(pc.VECTOR_EXTS,
+                                                                                         "field survey layer"))
+        layer = pc.ask_layer(path, "field survey layer")
+        return {"fields": path, "fields_layer": layer, "field_id": pf["id"], "field_columns": None}
+    dflt = defaults.get("fields") or None
+    if dflt and not Path(dflt).is_file():
+        dflt = None
+    q = "5b) Field survey layer for a field-wise sheet"
+    while True:
+        if dflt:
+            ans = pc.ask_text(q + " (type 0 for none)", dflt, _fields_check)
+        else:
+            raw = pc._input(f"{q} (Enter = none): ").strip()
+            if raw == "":
+                return none
+            ans, hint = _fields_check(raw)
+            if hint:
+                print(f"   {hint}")
+                continue
+        if ans == "":
+            return none
+        try:
+            layer = pc.ask_layer(ans, "field survey layer")
+            same = edit and dflt and Path(dflt).resolve() == Path(ans).resolve()
+            id_col, cols = ask_field_choice(ans, pc.layer_kw(ans).get("layer"),
+                                            defaults.get("field_id") if same else None,
+                                            defaults.get("field_columns") if same else None)
+        except UserError as e:
+            print(f"   {str(e)[0].upper() + str(e)[1:]}")
+            continue
+        return {"fields": Path(ans), "fields_layer": layer, "field_id": id_col, "field_columns": cols}
 
 
 def ask_class_names(report, class_field, previous, given=None, code_map=None):
@@ -3883,9 +4792,24 @@ def next_report(last):
     print(f"  levels      : {lv_text}")
     print(f"  projection  : {pc.crs_label(crs)}")
     print(f"  unit        : {unit.text}")
+    pf = meta.get("fields")
+    if pf:
+        print(f"  fields      : {pf.get('path')} (id column {pf.get('id')})")
     if not pc.ask_yes_no("Add the next report to this season? (n = answer all the questions again)", True):
         print()
         return None
+    fset = {}
+    if pf:
+        stored = Path(pf.get("path") or "")
+        if pf.get("path") and stored.is_file():
+            fset = {"fields": stored, "fields_layer": pf.get("layer")}
+        else:
+            print(f"   The sheet '{FIELD_SHEET}' of this season was made from the field survey layer "
+                  f"{(pf.get('file') or {}).get('name', '?')}, but that file is not found any more at "
+                  f"{pf.get('path')}.")
+            path = pc.ask_text("   Field survey layer (its new place)", None,
+                               pc._file_check(pc.VECTOR_EXTS, "field survey layer"))
+            fset = {"fields": path, "fields_layer": pc.ask_layer(path, "field survey layer")}
     given = {}
     while True:
         while True:
@@ -3933,7 +4857,7 @@ def next_report(last):
         print(f"  previous    : {prev}")
         print(f"  output      : {out}")
         print(f"  from the previous workbook: boundary {boundary.name}, levels {lv_text}, {unit.text}, "
-              f"{pc.crs_label(crs)}")
+              f"{pc.crs_label(crs)}" + (f", field survey {Path(fset['fields']).name}" if fset else ""))
         choice = pc.ask_start()
         if choice == "cancel":
             print("Cancelled.")
@@ -3944,7 +4868,7 @@ def next_report(last):
         print(pc.EDIT_NOTE)
     return dict(boundary=boundary, levels=levels, report=report, date=date, out=out, previous=prev, utm=crs,
                 unit=unit, class_field=class_field, allow_non_utm=True, boundary_layer=last.get("boundary_layer"),
-                report_layer=r_layer, class_names=class_names)
+                report_layer=r_layer, class_names=class_names, **fset)
 
 
 def describe_last(last):
@@ -3959,6 +4883,8 @@ def describe_last(last):
         print(f"  level {i}     : {lv.get('field')}{t}")
     print(f"  report      : {last['report']}  ({dmy(last['date']) if last.get('date') else '?'})")
     print(f"  previous    : {last.get('previous') or 'none (first report)'}")
+    if last.get("fields"):
+        print(f"  fields      : {last['fields']}")
     print(f"  output      : {last['out']}")
     print(f"  status      : {state}, started {last.get('started', '?')}")
     print("Its answers are the defaults below; for the next report give its workbook as the previous one.\n")
@@ -3987,6 +4913,15 @@ def _validate_cli(a, ap, b_paths):
         p = Path(pc.clean_path(a.previous))
         if not p.is_file():
             ap.error(f"--previous: file not found: {p}")
+    if a.fields:
+        p = Path(pc.clean_path(a.fields))
+        if not p.is_file():
+            ap.error(f"--fields: file not found: {p}")
+        if p.suffix.lower() not in pc.VECTOR_EXTS:
+            ap.error(f"--fields: {p.name} is not a vector file. {pc.FORMAT_HINT}")
+    elif a.fields_layer or a.field_id or a.field_columns:
+        if not a.previous:
+            ap.error("--fields-layer, --field-id and --field-columns need --fields (the field survey layer)")
 
 
 def split_list(text):
@@ -4026,6 +4961,14 @@ def main(argv=None):
     ap.add_argument("--allow-non-utm", action="store_true", help="accept a projected CRS that is not a UTM zone")
     ap.add_argument("--out", default=None, help="output .xlsx (default: <report name>_stats.xlsx next to the report)")
     ap.add_argument("--no-pivot", action="store_true", help="leave the real pivot table out (the plain cross-table stays)")
+    ap.add_argument("--fields", default=None, help="field survey layer for the sheet 'Field data' (one row per field "
+                    "id); may be the boundary file itself (default: none; a later report of a season that has the "
+                    "sheet uses the layer stored in the previous workbook)")
+    ap.add_argument("--fields-layer", default=None, help="layer of the field survey file when it has several")
+    ap.add_argument("--field-id", default=None, help="column of the field survey layer that holds the field id "
+                    "(default: found by the tool when it is clear)")
+    ap.add_argument("--field-columns", default=None, help="columns of the field survey layer carried into the sheet, "
+                    "comma separated (default: every column with values, without GIS leftovers)")
     ap.add_argument("--workers", type=int, default=None, help="threads (default: all cores)")
     ap.add_argument("--ask", action="store_true", help="question-and-answer mode")
     a = ap.parse_args(argv)
@@ -4043,7 +4986,7 @@ def main(argv=None):
                 defaults = dict(boundary=b_def, report=pc._existing(last.get("report")),
                                 levels=last.get("levels"), utm=last.get("utm"), unit=last.get("unit"),
                                 out=last.get("out"), class_field=last.get("class_field"),
-                                prev_out=last.get("previous"))
+                                prev_out=last.get("previous"), fields=pc._existing(last.get("fields")))
             if ans is None:
                 ans = pc.ask_all(interactive, defaults)
             if ans:
@@ -4108,8 +5051,11 @@ def main(argv=None):
                   Path(pc.clean_path(a.previous)) if a.previous else None, utm, unit, a.class_field,
                   a.allow_non_utm, not a.no_pivot, a.boundary_layer, a.report_layer, a.workers,
                   parse_class_names(a.class_names), make_code_map(a.harvested_code, a.remaining_code),
-                  a.report_kind, None, a.empty_units, level_titles=level_titles)
-        if res and not res["check_ok"]:
+                  a.report_kind, None, a.empty_units, level_titles=level_titles,
+                  fields=Path(pc.clean_path(a.fields)) if a.fields else None, fields_layer=a.fields_layer,
+                  field_id=a.field_id,
+                  field_columns=[c for c in split_list(a.field_columns) if c] if a.field_columns is not None else None)
+        if res and (not res["check_ok"] or not (res.get("fields") or {}).get("check_ok", True)):
             sys.exit(3)
     except UserError as e:
         print(f"ERROR: {e}", file=sys.stderr)

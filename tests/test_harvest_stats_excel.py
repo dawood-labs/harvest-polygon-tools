@@ -359,7 +359,7 @@ def test_question_mode_first_report_then_only_the_new_report(tmp_path, monkeypat
     r3 = report(tmp_path / "r_2026-01-25.gpkg", crops, harvest_classes(crops, step_rule(1200)))
     # first report: every question (boundary, 2 levels + titles, report, date, no previous, zone, unit, output)
     # (the boundary has two fields: level 2 takes the one that is left, only its title is asked)
-    left = typed(monkeypatch, [str(bp), "2", "region", "Zone", "Part", str(r1), "", "", "32631", "2",
+    left = typed(monkeypatch, [str(bp), "2", "region", "Zone", "Part", str(r1), "", "", "", "32631", "2",
                                str(tmp_path), "one", "", ""])
     hs.main(["--ask"])
     assert list(left) == [] and (tmp_path / "one.xlsx").is_file()
@@ -415,9 +415,9 @@ def test_edit_at_start_keeps_every_answer(tmp_path, monkeypatch, capsys):
     crops = crop_squares()
     r1 = report(tmp_path / "r_2026-01-05.gpkg", crops, harvest_classes(
         crops, step_rule(400, lambda x, y: 282 if 1500 < y < 1800 and 300 < x < 1300 else None)))
-    first = [str(bp), "2", "region", "Zone", "Part", str(r1), "2026-01-06", "", "Cloud", "32631", "2",
+    first = [str(bp), "2", "region", "Zone", "Part", str(r1), "2026-01-06", "", "", "Cloud", "32631", "2",
              str(tmp_path), "one", "n"]                   # 'n' at Start? = edit
-    again = ["", "", "", "", "Section", "", "", "", "", "", "", "", "", ""]          # only the 2nd title changes
+    again = ["", "", "", "", "Section", "", "", "", "", "", "", "", "", "", ""]      # only the 2nd title changes
     left = typed(monkeypatch, first + again + [""])
     hs.main(["--ask"])
     text = capsys.readouterr().out
@@ -1127,6 +1127,7 @@ def test_question_mode(tmp_path):
                str(rp), "1",                                    # no 'predicted': pick the class field from the list
                "",                                              # date from the file name
                "",                                              # first report
+               "",                                              # no field survey
                "EPSG:32631", "", "", "", ""]                    # projection, unit, folder, name, Start
     code, txt = ask(answers)
     assert code == 0, txt
@@ -1145,7 +1146,7 @@ def test_question_mode(tmp_path):
     # second report: the previous run's answers are the defaults, the last workbook is offered as previous
     rp2 = report(tmp_path / "Harvest_2026-01-20_x.gpkg", crops, harvest_classes(crops, step_rule(900)), field="cls")
     # ('n' at "Add the next report to this season?" asks for all the questions again)
-    answers = ["n", str(bp), "", "", "", "", "", str(rp2), "", "", "", "", "", "", "", "", ""]   # last: the report kind
+    answers = ["n", str(bp), "", "", "", "", "", str(rp2), "", "", "", "", "", "", "", "", "", ""]   # last: report kind
     code, txt = ask(answers)
     assert code == 0, txt
     assert "This folder already holds a season:" in txt and "A previous run was found:" in txt
@@ -1161,7 +1162,7 @@ def test_question_mode_rejects_wrong_answers(tmp_path):
     crops = crop_squares()
     rp = report(tmp_path / "r.gpkg", crops, harvest_classes(crops, step_rule(700)))
     answers = [str(bp), "5", "2", "1", "", "1", "2", "", str(rp), "2026-13-01", "12-01-2026",
-               str(tmp_path / "missing.xlsx"), "", "EPSG:32631", "", "", "", ""]
+               str(tmp_path / "missing.xlsx"), "", "", "EPSG:32631", "", "", "", ""]
     code, txt = ask(answers)
     assert code == 0, txt
     assert "Type a number from 1 to 3." in txt
