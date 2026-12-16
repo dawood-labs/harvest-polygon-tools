@@ -316,7 +316,7 @@ Messages:
 | `NOTE: boundary: ... holds 2 layers stacked one under the other ...` | the levels were put into one file under each other; the tool split and joined them | nothing; check the summary |
 | `ERROR: the boundary layer does not hold the levels together ...` | stacked layers where some polygons have no name at all, so they cannot be split | fill the empty names, or give one file per level |
 | `NOTE: boundary: left out ... (why)` | a file in the folder is not a boundary (the report, no polygons, ...) | nothing, if that is right |
-| `NOTE: boundary: 3 ... units of 326 lie in two or more ... units` | these small units cross the edge of a bigger unit; each takes the bigger unit that holds most of it | check them in the `_boundary_levels.gpkg` if it matters |
+| `NOTE: boundary: 72 ... units lie in two or more ... units: they are cut ...` | the levels cross each other; each unit is cut along the bigger unit's line, one row per piece, every name appears | nothing; open the `_boundary_levels.gpkg` to see the pieces |
 | `NOTE: boundary: 1 ... unit lie in no ... unit; shown as '(no value)'` | a small unit outside every bigger unit | check the files are of the same area |
 | `ERROR: the boundary files do not belong together ...` | the files cover different places, or more than 10 % of the small units lie outside a bigger level | give files of the same area, with their real coordinate system |
 | `ERROR: cannot tell which field holds the unit names in ...` | flag mode: a file has several possible name fields | add `--levels`, one field per file |

@@ -232,16 +232,24 @@ def test_split_units_and_units_without_a_bigger_unit(tmp_path):
     small = write(tmp_path / "parts.shp", geoms, {"part": [f"{a}/{b}/{c}" for a, b, c in names] + ["Lonely"]})
     res, txt, out = run(tmp_path, [small, big], [], rp, "2026-01-10", "s.xlsx")
     flat = " ".join(txt.split())
-    assert ("boundary: 2 part units of 9 lie in two or more zone units (less than 99.9 % in one); each takes the "
-            "name of the one that holds most of it.") in flat
-    assert "boundary: 1 part unit lie partly outside every zone unit (less than 99.9 % inside)" in flat
+    # the levels cross: the two parts that lie 10 % in West and 90 % in East are cut along the zone line, and the
+    # parts of the top row that reach above East (10 % and more) get a piece of their own without a zone
+    assert ("boundary: 2 part units lie in two or more zone units: they are cut along the zone boundary, so the "
+            "table has one row per part and zone piece (13 rows) and every name appears.") in flat
+    assert ("boundary: 2 part units lie partly outside every zone unit: the part outside is a row of its own, "
+            "shown as '(no value)' under zone.") in flat
     assert "boundary: 1 part unit lie in no zone unit; shown as '(no value)'." in flat
-    _, _, _, data = pyogrio.raw.read(str(hs.joined_path(out)))
-    zone = list(data[0])
-    xs = [g.centroid.x - 500000 for g in geoms]
-    assert zone[-1] is None
-    assert [z for z, x in zip(zone[:-1], xs) if 1000 < x < 1500] == ["East", "East"]     # 90 % in East
-    assert [z for z, x in zip(zone[:-1], xs) if x < 1000] == ["West"] * 4
+    _, _, wkb, data = pyogrio.raw.read(str(hs.joined_path(out)))
+    zone, part = list(data[0]), list(data[1])
+    got = {(z, p): shapely.area(g) for z, p, g in zip(zone, part, shapely.from_wkb(wkb))}
+    assert len(got) == len(zone) == 13
+    for p in {p for _, p in got}:
+        if p == "Lonely":
+            continue
+        assert abs(sum(a for (z, q), a in got.items() if q == p) - 500_000) < 1e-3       # no land lost or doubled
+    cut = [p for (z, p) in got if z == "West" and ("East", p) in got]
+    assert len(cut) == 2 and all(abs(got[("West", p)] - 50_000) < 1e-3 for p in cut)
+    assert got[(None, "Lonely")] == pytest.approx(10_000)
     h, rows, _ = stats_table(out)
     assert hs.NO_VALUE in [r[0] for r in rows]                            # the lonely unit: a zero row
     assert res["check_ok"]
@@ -343,9 +351,11 @@ def test_a_unit_stored_as_several_polygons(tmp_path):
                    {"zone": ["X", "X", "Y"]})
     units2 = write(tmp_path / "units2.shp", [B(0, 0, 1000, 2000), B(1000, 0, 2000, 2000)], {"unit": ["U1", "U2"]})
     res, txt, out = run(tmp_path, [zones2, units2], ["zone", "unit"], rp, "2026-01-10", "t.xlsx")
-    _, _, _, data = pyogrio.raw.read(str(hs.joined_path(out)))
-    assert list(data[0]) == ["X", "Y"]
-    assert "1 unit unit of 2 lie in two or more zone units" in " ".join(txt.split())
+    _, _, wkb, data = pyogrio.raw.read(str(hs.joined_path(out)))
+    # U1 lies 60 % in X (two polygons) and 40 % in Y: it is cut in two pieces, the X piece is one feature
+    assert list(data[0]) == ["X", "Y", "Y"] and list(data[1]) == ["U1", "U1", "U2"]
+    assert list(shapely.area(shapely.from_wkb(wkb))) == pytest.approx([1_200_000, 800_000, 2_000_000])
+    assert "1 unit unit lie in two or more zone units: they are cut along the zone boundary" in " ".join(txt.split())
 
 
 def test_layer_of_a_geopackage_and_an_ordinary_layer_with_notes(tmp_path):

@@ -9,8 +9,11 @@ Inputs
              unit inwards; every distinct combination of the chosen values is one row of the table.
              It may also be ONE FILE PER LEVEL (several files, or the folder that holds them), or one file with
              the levels stacked under each other: the tool orders the levels (fewest polygons = largest unit),
-             finds the name field of each file, gives every smallest unit the name of the bigger unit holding
-             most of its area, and saves that joined layer as <output name>_boundary_levels.gpkg.
+             finds the name field of each file and joins them. When every smallest unit lies in one bigger
+             unit, each takes that unit's name. When the levels cross (a smallest unit lies in two or more
+             bigger units), the units are cut along the bigger units' lines: every piece is a row with its
+             exact name at every level, and land inside a bigger unit but in no smaller unit is a row too.
+             The joined layer is saved as <output name>_boundary_levels.gpkg.
   REPORT   : one harvest report (polygons with a class field, `predicted` by default): 81 = remaining
              cane, 82 = harvested, any other code is kept as its own column and counted as remaining.
              A report after the first one may be CUMULATIVE (it covers the whole crop again; its 82 is
@@ -444,15 +447,27 @@ def first_wins(parts, prow, workers=1):
 
 # ---------------------------------------------------------------- boundary from several layers (one per level)
 # Analysts often have one file per level (for example 1 region, 7 provinces, 57 districts, 326 subdistricts, each
-# file with one name field). The tool joins them itself: the file with the most polygons gives the units (its
-# geometry is kept exactly) and every unit takes the name of the bigger unit of each other level that holds the
-# largest share of its area. After the join the boundary is one layer with all level fields, as if the user had
-# given it like that.
+# file with one name field). The tool joins them itself: the file with the most polygons gives the units.
+# When the levels nest, every unit keeps its geometry exactly and takes the name of the bigger unit of each other
+# level that holds it. When they cross, the units are cut into the pieces of the overlay of all levels (each piece
+# named by every level that holds it) and thin edge slivers are added to a neighbouring piece (see
+# overlay_levels). After the join the boundary is one layer with all level fields, as if the user had given it
+# like that.
 JOINED_SUFFIX = "_boundary_levels"        # <output name>_boundary_levels.gpkg: the joined boundary
 JOINED_LAYER = "boundary_levels"
 SPLIT_SHARE = 0.999                       # a unit with less of its area in its bigger unit is "split"
 MAX_OUTSIDE = 0.10                        # more of the units' area outside every bigger unit: the files do not belong
                                           # together
+# Crossing levels: a piece of the overlay is a row of its own when it is real land, i.e. when ANY of these holds:
+#   it is the largest piece of its smallest unit or of any name of a bigger level (so every name with area shows);
+#   it holds at least SLIVER_SHARE of the area of a unit it belongs to (at any level);
+#   it is at least SLIVER_M2 large AND on average at least SLIVER_WIDTH wide (2 x area / perimeter).
+# Anything else is an edge sliver (boundary files never match exactly along shared edges) and is added to the
+# largest piece of the same smallest unit, or, for land in no smallest unit, to the piece next to it.
+SLIVER_SHARE = 0.01
+SLIVER_M2 = 10_000.0                      # 1 hectare (2.47 acres)
+SLIVER_WIDTH = 10.0                       # metres
+GAP_TOL_M2 = 1.0                          # land in a bigger unit but in no smaller unit below this in all: none
 
 
 def split_paths(text):
@@ -1035,9 +1050,12 @@ _JOIN_MEMO = {}          # the last join of boundary levels: {'key', 'values', '
 
 
 def join_levels(plan, area_crs, workers=1):
-    """Give every unit of the smallest level the name of the unit of each bigger level that holds the largest
-    share of its area (areas in area_crs). Fills plan['values'] (one list per level, rows of the smallest layer)
-    and plan['facts']; UserError when the layers do not belong together."""
+    """Join the levels (areas in area_crs). Nested levels: every unit of the smallest level takes the name of the
+    unit of each bigger level that holds the largest share of its area; plan['values'] = one list per level, rows
+    of the smallest layer, and plan['pieces'] = None. Crossing levels (a unit cut by a bigger level's line
+    beyond sliver size) or land of a bigger level in no smallest unit: plan['pieces'] = the pieces of the overlay
+    of all levels (overlay_levels). Also fills plan['facts'] and plan['cut']; UserError when the layers do not
+    belong together."""
     k = crs_text(pyproj.CRS(area_crs))
     if plan.get("joined_crs") == k:
         return plan
@@ -1050,12 +1068,12 @@ def join_levels(plan, area_crs, workers=1):
                                for x in lv], sort_keys=True, default=str))
     if _JOIN_MEMO.get("key") == memo_key:
         plan.update(values=[list(v) for v in _JOIN_MEMO["values"]], facts=[dict(f) for f in _JOIN_MEMO["facts"]],
-                    joined_crs=k)
+                    pieces=_JOIN_MEMO["pieces"], cut=_JOIN_MEMO["cut"], joined_crs=k)
         return plan
     last = len(lv) - 1
     small = _geoms(plan, last, area_crs, workers)
     s_box = shapely.box(*shapely.total_bounds(small["parts"])) if len(small["parts"]) else None
-    values, facts = [], []
+    values, facts, gap_maybe = [], [], False
     for i in range(last):
         big = _geoms(plan, i, area_crs, workers)
         b_box = shapely.box(*shapely.total_bounds(big["parts"])) if len(big["parts"]) else None
@@ -1082,28 +1100,265 @@ def join_levels(plan, area_crs, workers=1):
                       "part_out": int((has & (sh["best"] >= 0) & (share < SPLIT_SHARE) & (sh["n_parents"] == 1)).sum()),
                       "none": int((has & (sh["best"] < 0)).sum()), "outside": outside / tot if tot else 0.0})
         values.append(val)
+        # land of this level in no smallest unit? (bigger units that overlap each other only make this test say
+        # yes too often; the overlay then finds no such land)
+        gap_maybe |= float(shapely.area(big["parts"]).sum()) - float(sh["covered"].sum()) > GAP_TOL_M2
     values.append([norm_value(v) for v in _rows(lv[last], lv[last]["cols"][lv[last]["field"]])])
-    plan.update(values=values, facts=facts, joined_crs=k)
-    _JOIN_MEMO.update(key=memo_key, values=[list(v) for v in values], facts=[dict(f) for f in facts])
+    pieces, cut = None, None
+    if gap_maybe or any(f["split"] or f["part_out"] for f in facts):
+        pc.tick("cutting the boundary units along the lines of the bigger units")
+        pieces, cut, cut_facts = overlay_levels(plan, area_crs, workers)
+        if pieces is not None:
+            for f, c in zip(facts, cut_facts):
+                f.update(c)
+    plan.update(values=values, facts=facts, pieces=pieces, cut=cut, joined_crs=k)
+    _JOIN_MEMO.update(key=memo_key, values=[list(v) for v in values], facts=[dict(f) for f in facts],
+                      pieces=pieces, cut=cut)
     return plan
+
+
+def _polygons_of(g, src):
+    """The polygon parts of geometries g (results of overlay operations: may be multi-part, collections with
+    lines, or empty) and, for each part, src of the geometry it came from."""
+    p, i = shapely.get_parts(g, return_index=True)
+    p2, i2 = shapely.get_parts(p, return_index=True)
+    ok = (shapely.get_type_id(p2) == 3) & ~shapely.is_empty(p2)
+    ok[ok] = shapely.area(p2[ok]) > 0
+    return p2[ok], np.asarray(src)[i[i2[ok]]]
+
+
+def _cut_by(pieces, bparts, workers):
+    """Cut every piece along the polygons of one level. Returns (polygons, piece of each, part of the level
+    holding it or -1 for the rest of a piece outside every part). Polygons of the level that overlap: the first
+    in file order keeps the shared part (as for the boundary layer)."""
+    if not len(pieces):
+        return pieces, np.zeros(0, np.int64), np.zeros(0, np.int64)
+    if not len(bparts):
+        return pieces, np.arange(len(pieces)), np.full(len(pieces), -1, np.int64)
+    pi, bi = STRtree(bparts).query(pieces, predicate="intersects")
+    o = np.lexsort((bi, pi))
+    pi, bi = pi[o], bi[o]
+    first = np.r_[True, pi[1:] != pi[:-1]] if len(pi) else np.zeros(0, bool)
+    # a piece whose first part (in file order) holds all of it is not cut at all
+    whole = np.zeros(len(pi), bool)
+    whole[first] = shapely.contains(bparts[bi[first]], pieces[pi[first]])
+    owner = np.full(len(pieces), -1, np.int64)
+    owner[pi[whole]] = bi[whole]
+    done = np.zeros(len(pieces), bool)
+    done[pi[whole]] = True
+    hits = {}
+    for a, b in zip(pi[~done[pi]], bi[~done[pi]]):
+        hits.setdefault(int(a), []).append(int(b))
+    todo = sorted(hits, key=lambda a: -shapely.get_num_coordinates(pieces[a]))
+
+    def one(a):
+        rest, out = pieces[a], []
+        for b in hits[a]:
+            try:
+                out.append((shapely.intersection(rest, bparts[b]), b))
+                rest = shapely.difference(rest, bparts[b])
+            except shapely.errors.GEOSException:          # a shape GEOS cannot cut: snapped to a micrometre grid
+                r2 = shapely.make_valid(shapely.set_precision(rest, 1e-6))
+                b2 = shapely.make_valid(shapely.set_precision(bparts[b], 1e-6))
+                out.append((shapely.intersection(r2, b2), b))
+                rest = shapely.difference(r2, b2)
+        out.append((rest, -1))
+        return a, out
+    with ThreadPoolExecutor(max(1, min(workers, len(todo) or 1))) as ex:
+        got = list(ex.map(one, todo))
+    keep = ~np.isin(np.arange(len(pieces)), list(hits))         # whole pieces and pieces touching no part
+    geoms, src, part = [pieces[keep]], [np.flatnonzero(keep)], [owner[keep]]
+    for a, out in got:
+        g = np.array([x[0] for x in out], dtype=object)
+        p, s = _polygons_of(g, np.arange(len(out)))
+        geoms.append(p)
+        src.append(np.full(len(p), a, np.int64))
+        part.append(np.array([out[k][1] for k in s], dtype=np.int64))
+    return np.concatenate(geoms), np.concatenate(src), np.concatenate(part)
+
+
+def overlay_levels(plan, area_crs, workers=1):
+    """The pieces of the overlay of all levels (in area_crs): every smallest unit is cut along the lines of the
+    units of every bigger level, and land of a bigger unit that lies in no smallest unit is a piece too. Every
+    piece is named by each level that holds it (None for a level that does not). Edge slivers are added to a
+    neighbouring piece (rule at SLIVER_SHARE). Returns (pieces, cut, per-level facts), or (None, None, None)
+    when nothing is cut and there is no such land: then the plain join (one name per unit) is exact.
+    pieces = {'wkb', 'crs', 'values'} (one feature per piece; values: one list per level); cut = numbers for
+    the messages; facts per level: units split between two or more of its units / partly outside all of them /
+    in none."""
+    lv = plan["levels"]
+    last = len(lv) - 1
+    groups = [name_groups(x) for x in lv]
+    small = _geoms(plan, last, area_crs, workers)
+    P = small["parts"]
+    unit = small["prow"].astype(np.int64)
+    lab = np.full((len(P), last + 1), -1, dtype=np.int64)
+    lab[:, last] = groups[last][0][unit]
+    for i in range(last - 1, -1, -1):
+        big = _geoms(plan, i, area_crs, workers)
+        bp = big["parts"]
+        bg = groups[i][0][big["prow"]]
+        if len(bp):
+            # land of this level in no piece so far: one more piece, without a smallest unit
+            gap = shapely.difference(shapely.union_all(bp), shapely.union_all(P)) if len(P) else shapely.union_all(bp)
+            gp, _ = _polygons_of(np.array([gap], dtype=object), [0])
+            gp = gp[shapely.area(gp) > pc.NOISE_M2]
+            if len(gp):
+                P = np.concatenate([P, gp])
+                unit = np.concatenate([unit, np.full(len(gp), -1, np.int64)])
+                lab = np.vstack([lab, np.full((len(gp), last + 1), -1, np.int64)])
+        P, src, part = _cut_by(P, bp, workers)
+        unit, lab = unit[src], lab[src]
+        lab[:, i] = np.where(part >= 0, bg[np.maximum(part, 0)], -1)
+    gap = unit < 0
+
+    # ---- edge slivers
+    area = shapely.area(P)
+    perim = shapely.length(P)
+    gid_col = np.where(gap, np.arange(len(P)), -1)               # land in no smallest unit: every polygon alone
+    rows = np.column_stack([unit, gid_col, lab])
+    _, grp = np.unique(rows, axis=0, return_inverse=True)
+    grp = grp.ravel()
+    n_g = int(grp.max()) + 1 if len(grp) else 0
+    g_area = np.bincount(grp, weights=area, minlength=n_g)
+    g_per = np.bincount(grp, weights=perim, minlength=n_g)
+    g_first = np.full(n_g, len(P), np.int64)
+    np.minimum.at(g_first, grp, np.arange(len(P)))
+    g_unit, g_lab = unit[g_first], lab[g_first]
+    keep = (g_area >= SLIVER_M2) & (2 * g_area >= SLIVER_WIDTH * g_per)
+    for j in range(last + 1):
+        has = g_lab[:, j] >= 0
+        if not has.any():
+            continue
+        n_j = int(g_lab[has, j].max()) + 1
+        tot = np.bincount(g_lab[has, j], weights=g_area[has], minlength=n_j)
+        keep[has] |= g_area[has] >= SLIVER_SHARE * tot[g_lab[has, j]]
+        o = np.flatnonzero(has)[np.lexsort((-g_area[has], g_lab[has, j]))]
+        keep[o[np.r_[True, g_lab[o[1:], j] != g_lab[o[:-1], j]]]] = True     # the largest piece of every name
+    o = np.flatnonzero(g_unit >= 0)
+    o = o[np.lexsort((-g_area[o], g_unit[o]))]
+    f = o[np.r_[True, g_unit[o[1:]] != g_unit[o[:-1]]]] if len(o) else o
+    largest_of_unit = np.full(small["n"], -1, np.int64)
+    largest_of_unit[g_unit[f]] = f
+    keep[f] = True
+    target = np.arange(n_g)
+    sl = ~keep & (g_unit >= 0)
+    target[sl] = largest_of_unit[g_unit[sl]]
+    # a sliver of land in no smallest unit goes to the piece next to it that shares the longest edge with it
+    # (one with the same names at the levels that hold the sliver first)
+    gs = np.flatnonzero(~keep & (g_unit < 0))
+    if len(gs):
+        is_gs = np.zeros(n_g, bool)
+        is_gs[gs] = True
+        pk = np.flatnonzero(~is_gs[grp])                         # polygons a sliver may join
+        if len(pk):
+            tree = STRtree(P[pk])
+            gpoly = P[g_first[gs]]
+            near = shapely.buffer(gpoly, 1.0)
+            a, b = tree.query(near, predicate="intersects")
+            if len(a):
+                shared = shapely.area(shapely.intersection(near[a], P[pk[b]]))
+                cand = target[grp[pk[b]]]
+                same = ((g_lab[cand] == g_lab[gs[a]]) | (g_lab[gs[a]] < 0)).all(axis=1)
+                o = np.lexsort((-shared, ~same, a))
+                f = o[np.r_[True, a[o][1:] != a[o][:-1]]]
+                target[gs[a[f]]] = cand[f]
+            alone = np.setdiff1d(np.arange(len(gs)), a)              # touching nothing: the nearest piece
+            if len(alone):
+                ia, ib = tree.query_nearest(gpoly[alone])
+                _, f = np.unique(ia, return_index=True)
+                target[gs[alone[ia[f]]]] = target[grp[pk[ib[f]]]]
+        else:
+            keep[gs] = True
+    n_sliver = int((target != np.arange(n_g)).sum())
+    sliver_m2 = float(g_area[target != np.arange(n_g)].sum())
+    final = target[grp]
+    f_unit, f_lab = g_unit[final], g_lab[final]
+
+    names = [groups[j][1] for j in range(last + 1)]
+    fkeys = [tuple(names[j][x] if x >= 0 else None for j, x in enumerate(r)) for r in f_lab]
+    per_unit = {}
+    for u, key in zip(f_unit, fkeys):
+        if u >= 0:
+            per_unit.setdefault(int(u), set()).add(key)
+    if all(len(s) == 1 for s in per_unit.values()) and not (f_unit < 0).any():
+        # nested: every unit keeps one name and no land outside the units makes a row of its own; slivers alone
+        # (for example a top level drawn a little wider than the units) change nothing, so the plain join is used
+        return None, None, None
+
+    # ---- one feature per smallest unit and name combination (land in no smallest unit: per combination)
+    feat = {}
+    for k, (u, key) in enumerate(zip(f_unit, fkeys)):
+        feat.setdefault((int(u) if u >= 0 else small["n"], key), []).append(k)
+    order = sorted(feat, key=lambda x: (x[0], min(feat[x])))
+    groups_ix = [feat[x] for x in order]
+
+    def dissolve(ix):
+        return P[ix[0]] if len(ix) == 1 else shapely.union_all(P[ix])
+    with ThreadPoolExecutor(max(1, min(workers, len(groups_ix)))) as ex:
+        geoms = list(ex.map(dissolve, groups_ix))
+    values = [[x[1][j] for x in order] for j in range(last + 1)]
+    pieces = {"wkb": shapely.to_wkb(np.array(geoms, dtype=object)), "crs": crs_text(pyproj.CRS(area_crs)),
+              "values": values}
+    total = float(area.sum())
+    keys = {x[1] for x in order}
+    gap_keys = {x[1] for x in order if x[0] >= small["n"]}
+    kept_gap_m2 = float(sum(area[k] for x in order if x[0] >= small["n"] for k in feat[x]))
+    cut = {"rows": len(keys), "gap_rows": len(gap_keys), "gap_share": kept_gap_m2 / total if total else 0.0,
+           "slivers": n_sliver, "sliver_share": sliver_m2 / total if total else 0.0,
+           "units_cut": sum(len(s) > 1 for s in per_unit.values())}
+    facts = []
+    for j in range(last):
+        named = {}
+        for u, key in zip(f_unit, fkeys):
+            if u >= 0:
+                named.setdefault(int(u), set()).add(key[j])
+        facts.append({"split": sum(len(s - {None}) >= 2 for s in named.values()),
+                      "part_out": sum(None in s and len(s) >= 2 for s in named.values()),
+                      "none": sum(s == {None} for s in named.values())})
+    return pieces, cut, facts
+
+
+def _share_text(x):
+    """A share of the area as plain text: '0.42 %', 'less than 0.01 %'."""
+    return f"{100 * x:.2f} %" if x >= 0.0001 else "less than 0.01 %"
 
 
 def join_lines(plan):
     """Plain sentences on how well the units fit into the bigger units (for the summary and the NOTE)."""
     lv = plan["levels"]
     small = lv[-1]["level"]
+    cut = plan.get("cut")
     out = []
     for f in plan["facts"]:
-        if f["split"]:
-            out.append(f"{pc.plural(f['split'], small + ' unit')} of {lv[-1]['n']:,} lie in two or more "
-                       f"{f['level']} units (less than 99.9 % in one); each takes the name of the one that holds most "
-                       f"of it.")
-        if f["part_out"]:
-            out.append(f"{pc.plural(f['part_out'], small + ' unit')} lie partly outside every {f['level']} unit "
-                       f"(less than 99.9 % inside); each takes the name of the unit it touches.")
+        if cut:                                           # crossing levels: the units were cut into pieces
+            if f["split"]:
+                out.append(f"{pc.plural(f['split'], small + ' unit')} lie in two or more {f['level']} units: they "
+                           f"are cut along the {f['level']} boundary, so the table has one row per {small} and "
+                           f"{f['level']} piece ({pc.plural(cut['rows'], 'row')}) and every name appears.")
+            if f["part_out"]:
+                out.append(f"{pc.plural(f['part_out'], small + ' unit')} lie partly outside every {f['level']} "
+                           f"unit: the part outside is a row of its own, shown as '{NO_VALUE}' under "
+                           f"{f['level']}.")
+        else:
+            if f["split"]:
+                out.append(f"{pc.plural(f['split'], small + ' unit')} of {lv[-1]['n']:,} reach into a second "
+                           f"{f['level']} unit only with thin edge slivers; each takes the name of the "
+                           f"{f['level']} unit that holds it.")
+            if f["part_out"]:
+                out.append(f"{pc.plural(f['part_out'], small + ' unit')} lie partly outside every {f['level']} "
+                           f"unit (less than 99.9 % inside); each takes the name of the unit it touches.")
         if f["none"]:
             out.append(f"{pc.plural(f['none'], small + ' unit')} lie in no {f['level']} unit; shown as "
                        f"'{NO_VALUE}'.")
+    if cut and cut["gap_rows"]:
+        out.append(f"{pc.plural(cut['gap_rows'], 'piece')} of land inside the boundary lie in no {small} unit "
+                   f"({_share_text(cut['gap_share'])} of the area): each is a row of its own, named by the levels "
+                   f"that hold it ('{NO_VALUE}' for the others), so its crop is not counted as outside.")
+    if cut and cut["slivers"]:
+        out.append(f"Thin edge slivers where the boundary files do not match exactly "
+                   f"({pc.plural(cut['slivers'], 'piece')}, {_share_text(cut['sliver_share'])} of the area) are "
+                   f"added to the piece next to them: they make no rows of their own, and their crop still counts.")
     if not out:
         out.append("Every unit lies inside one bigger unit.")
     return out
@@ -1144,15 +1399,21 @@ def joined_path(out):
 
 
 def write_joined(plan, path):
-    """The joined boundary as one GeoPackage: the polygons of the smallest level exactly as they are in their
-    file (same geometry, same order, same coordinate system) with one field per level."""
+    """The joined boundary as one GeoPackage with one field per level. Nested levels: the polygons of the smallest
+    level exactly as they are in their file (same geometry, same order, same coordinate system). Crossing levels:
+    the pieces of the overlay (plan['pieces'], in the projection of the areas)."""
     path = Path(path)
     small = plan["levels"][-1]
     if any(path.resolve() == x["path"].resolve() for x in plan["levels"]):
         raise UserError(f"the joined boundary {path.name} would replace one of the boundary files; choose another "
                         f"output name")
+    pieces = plan.get("pieces")
+    if pieces:
+        geometry, crs, columns = pieces["wkb"], pieces["crs"], pieces["values"]
+    else:
+        geometry, crs, columns = _rows(small, small["wkb"]), small["crs"], plan["values"]
     data = []
-    for vals in plan["values"]:
+    for vals in columns:
         nums = [v for v in vals if v is not None]
         if nums and all(isinstance(v, int) for v in nums):
             if len(nums) == len(vals):
@@ -1168,8 +1429,8 @@ def write_joined(plan, path):
         if p.exists():
             p.unlink()
     try:
-        pyogrio.raw.write(str(tmp), geometry=_rows(small, small["wkb"]), field_data=data,
-                          fields=[x["level"] for x in plan["levels"]], geometry_type="Unknown", crs=small["crs"],
+        pyogrio.raw.write(str(tmp), geometry=geometry, field_data=data,
+                          fields=[x["level"] for x in plan["levels"]], geometry_type="Unknown", crs=crs,
                           driver="GPKG", layer=JOINED_LAYER)
         os.replace(tmp, path)
     except OSError as e:
@@ -2791,7 +3052,8 @@ def build_workbook(tab, levels, unit, area_crs, meta, report_info, previous_name
     # ---- Chart data + Dashboard
     cd = wb.create_sheet("Chart data")
     cd.sheet_state = "hidden"            # the charts need their numbers in cells; nobody has to look at them
-    write_dashboard(dash, cd, dashboard_results(tab, titles, unit, area_crs, report_info, previous_name))
+    write_dashboard(dash, cd, dashboard_results(tab, titles, unit, area_crs, report_info, previous_name,
+                                                bool(meta.get("cut_levels"))))
 
     write_data_sheet(wb, meta, tab.values, fs["tab"].values if fs is not None else fvalues)
     wb.properties.title = f"Harvest statistics {dmy(last)}"
@@ -3000,7 +3262,7 @@ def add_pivot(pv, st, tab, header, rows, hr, pivot_ref, wb):
     pv._pivots.append(pt)
 
 
-def dashboard_results(tab, titles, unit, area_crs, report_info, previous_name):
+def dashboard_results(tab, titles, unit, area_crs, report_info, previous_name, cut=False):
     """The plain results structure the Dashboard is drawn from (numbers in the unit, full precision; no
     geometry, no openpyxl objects). Keys:
       unit            {"text", "header", "decimals", "format"}   (format = Excel number format of areas)
@@ -3014,7 +3276,8 @@ def dashboard_results(tab, titles, unit, area_crs, report_info, previous_name):
       by_level1       [(name, harvested, remaining, total)], most remaining crop first; at most 20 rows, the
                       rest summed in one 'Others (n)' row; the outside row, when there is one, is the last
       top_level2      [(label 'level-2 (level-1)', remaining)] the 10 largest remaining, [] with one level
-      finest          [(harvested, total)] of every unit of the last level that holds crop
+      finest          [(harvested, total)] of every unit of the last level that holds crop (cut = the boundary
+                      levels crossed and the rows are pieces: the pieces are added up per last-level name)
       other           area of the codes other than 81 / 82 at the latest date (it is part of `remaining`)
       other_codes     their texts, e.g. ['282']
       report, boundary, previous, projection    texts for the notes
@@ -3037,7 +3300,15 @@ def dashboard_results(tab, titles, unit, area_crs, report_info, previous_name):
         g2 = [(g, n) for g, n in tab.grouped(2) if g != OUTSIDE_KEY and n["remaining"] > 0]
         g2.sort(key=lambda x: -x[1]["remaining"])
         top2 = [(f"{shown(g[1])} ({shown(g[0])})", n["remaining"]) for g, n in g2[:10]]
-    finest = [(n["harvested"], n["total"]) for g, n in tab.grouped(tab.nl) if g != OUTSIDE_KEY and n["total"] > 0]
+    finest = [(n["harvested"], n["total"]) for g, n in tab.grouped(tab.nl) if g != OUTSIDE_KEY]
+    if cut:
+        per = {}
+        for g, n in tab.grouped(tab.nl):
+            if g != OUTSIDE_KEY and g[-1] is not None:
+                h, t = per.get(g[-1], (0.0, 0.0))
+                per[g[-1]] = (h + n["harvested"], t + n["total"])
+        finest = list(per.values())
+    finest = [(h, t) for h, t in finest if t > 0]
     iso = [dt.date.fromisoformat(d) for d in tab.dates]
     days = [None] + [(y - x).days for x, y in zip(iso, iso[1:])]
     pace = [None if not n else v / n for v, n in zip(tot["period"], days)]
@@ -3832,7 +4103,7 @@ def run(boundary, levels, report, date, out, previous=None, utm=None, unit=None,
     if rb is not None and bb is not None:
         pc.check_same_place("report", report.name, rcrs or bcrs, rb, "boundary layer", b_name, bcrs or rcrs, bb)
     area_crs = pc.resolve_area_crs(utm, rcrs or bcrs, bounds, allow_non_utm)
-    sources = None
+    sources, cut = None, False
     if plan is not None:
         pc.tick(f"joining {len(plan['levels'])} boundary levels")
         join_levels(plan, area_crs, workers)
@@ -3841,6 +4112,7 @@ def run(boundary, levels, report, date, out, previous=None, utm=None, unit=None,
             print(f"NOTE: {n}")
             notes.append(n)
         boundary = write_joined(plan, joined_path(out))
+        cut = bool(plan.get("pieces"))
         sources = [{"file": file_sig(x["path"]), "layer": x.get("layer"), "field": x["field"], "level": x["level"]}
                    for x in plan["levels"]]
         if level_titles:
@@ -3912,7 +4184,7 @@ def run(boundary, levels, report, date, out, previous=None, utm=None, unit=None,
     try:
         res = _run(boundary, levels, report, date, out, previous, area_crs, unit, class_field, pivot, workers,
                    prev_meta, prev_values, labels, notes, warns, assume, t0, code_map, report_kind, confirm_kind,
-                   empty_units, confirm_empty, sources, fl, fmeta)
+                   empty_units, confirm_empty, sources, fl, fmeta, cut)
     except KeyboardInterrupt:
         save_last_run(dict(info, status="interrupted"))
         raise
@@ -3925,7 +4197,7 @@ def run(boundary, levels, report, date, out, previous=None, utm=None, unit=None,
 
 def _run(boundary, levels, report, date, out, previous, area_crs, unit, class_field, pivot, workers,
          prev_meta, prev_values, labels, notes, warns, assume, t0, code_map=None, report_kind="auto",
-         confirm_kind=None, empty_units=None, confirm_empty=None, sources=None, fl=None, fmeta=None):
+         confirm_kind=None, empty_units=None, confirm_empty=None, sources=None, fl=None, fmeta=None, cut=False):
     fields = [lv["field"] for lv in levels]
     code_map = dict(code_map or {})
     if code_map:
@@ -4116,6 +4388,8 @@ def _run(boundary, levels, report, date, out, previous, area_crs, unit, class_fi
             "code_map": code_map, "empty_units": empty_units, "written": time.strftime("%Y-%m-%d %H:%M:%S")}
     if sources:
         meta["boundary_sources"] = sources              # the files the joined boundary was made from
+    if cut or (prev_meta or {}).get("cut_levels"):
+        meta["cut_levels"] = True                       # the rows are pieces of crossing levels (kept all season)
     if fs is not None:
         meta["fields"] = dict(fmeta, first_date=fs["first_date"])
     wb, facts = build_workbook(tab, levels, unit, area_crs, meta,

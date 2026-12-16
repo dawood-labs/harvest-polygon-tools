@@ -273,9 +273,13 @@ to join them in a GIS first. The tool works out the rest and shows one summary:
   the tool asks once for that file (flag mode: give `--levels`).
 - Column titles: the field names. When every file uses the same field name (e.g. `name`), the part of the file
   names that differs is used (`area_Region.shp`, `area_District.shp` -> `Region`, `District`).
-- Join: the smallest units keep their polygons exactly. Each one gets the name of the bigger unit that holds most
-  of its area. A NOTE counts units split between two bigger units (less than 99.9 % in one) and units with no
-  bigger unit (shown as `(no value)`). Files that do not cover the same place, or where more than 10 % of the small
+- Join, nested levels (every small unit lies in one bigger unit): the smallest units keep their polygons exactly and
+  each one gets the name of the bigger unit that holds most of its area.
+- Join, crossing levels (small units cut by the line of a bigger level, e.g. UCs that lie in several villages): the
+  units are cut into the pieces of all levels; one row per piece, named by every level that holds it, so every name
+  of every level appears and each unit's total is exact. Thin edge slivers (boundary lines that do not match) are
+  joined to a bigger piece of the same smallest unit. Land inside a bigger level but in no smaller unit gets its own
+  row with `(no value)` for the missing levels; only crop outside every level is `(outside the boundary)`. Files that do not cover the same place, or where more than 10 % of the small
   units lie outside a bigger level, are refused.
 - A folder: only its vector files are read (not sub-folders). Skipped, with the reason: the report, a layer whose
   class field holds 81 / 82, layers without polygons, files that are not vector layers, and the joined file of an
