@@ -31,6 +31,10 @@ classified raster + field layer (L1)
 
 L1 means the area that had cane before this report.
 
+Reports are cumulative: report 1 first, then report 2, 3 ... on the same L1.
+From report 2 on, give Tool 2 the result of the previous report (`--previous`, or question 7).
+Then area that was harvested (82) in the previous report never comes back as remaining cane (81).
+
 ## Why they exist
 
 Analysts used two ArcMap Model Builder models for every report.
@@ -108,8 +112,14 @@ Tool 2 asks, for example:
 5) Unit for areas:
 6) Turn small harvested pieces that touch remaining cane into remaining cane? [Y/n]:
    Largest piece size in acres (pieces <= this size change) [0.2]:
+7) Previous report: its harvested (82) area stays harvested in this report.
+   Previous report result (.shp / .gpkg / .geojson, or none) [none]:
 Start? [Y = start, e = edit the answers, c = cancel]:
 ```
+
+Question 7: for the first report type `none` (or press Enter when `[none]` is shown).
+From the second report on, give the result file of the previous report. When you start a new report, Enter offers
+the result of your last run and says so (`Enter = ... (the result of your last run)`); check it is the report before.
 
 Tool 2 always writes both classes in question mode (`--classes 81` or `82` exists in flag mode).
 Use the same L1, the same UTM zone and the same unit in both tools.
@@ -120,7 +130,10 @@ Use the same L1, the same UTM zone and the same unit in both tools.
 python preprocess_classified.py --raster classified.tif --l1 L1.shp --out remaining_cane.shp --min-acres 0.2 --utm 47N --neighbors 4
 python postprocess_remaining.py --final checked.shp --l1 L1.shp --out final.shp --sliver-acres 0.2 --utm 47N
 python postprocess_remaining.py --final checked.gpkg --l1 L1.gpkg --l1-layer fields --out final.geojson --unit hectares --utm 47N
+python postprocess_remaining.py --final checked_2.shp --l1 L1.shp --out final_2.shp --utm 47N --previous final_1.shp
 ```
+
+The last line is report 2: `--previous` is the result of report 1.
 
 `--min-acres` / `--sliver-acres` are always in acres (old scripts keep working).
 `--min-area` / `--sliver-area` are in the unit of `--unit`; giving both forms is an error.
@@ -153,6 +166,43 @@ Run `python <tool>.py --help` to see every flag.
 - The RESULT block shows a `% of area` column (Tool 1: share of the cane inside L1; Tool 2: share of 81 + 82, and the changed small pieces as a share of L1).
 - Tool 2 prints an area check. `OK` means 81 + 82 equals the area of L1.
 
+### Previous report (report 2, 3 ...)
+
+Why: Tool 2 turns small harvested pieces (0.2 acres or smaller) that touch remaining cane into remaining cane.
+In report 2 such a piece can be area that was already harvested in report 1.
+Without the previous report it would come back as remaining cane, and the statistics would show a negative harvest.
+
+What `--previous` does, step by step:
+
+1. It reads the previous report's result and keeps the polygons with `predicted` = 82 (harvested).
+   Other classes (81, cloud, no data) are not used. A file in another coordinate system is reprojected;
+   broken shapes are repaired (a NOTE line says how many).
+2. After the sliver rule, every remaining (81) polygon is cut by those harvested polygons.
+   The shared area becomes 82. The new 82 pieces are merged with the 82 polygons they touch.
+3. Only area inside this L1 can change. Harvested polygons of the previous report outside this L1 are not used.
+4. 81 + 82 still equals L1. The two layers never match to the millimetre (other vertices, a projection
+   round trip), so a part narrower than 1 cm on average is not moved: no slivers are made.
+
+The RESULT block gets a section `Previous report (its harvested area stays harvested)`, for example:
+
+```
+Previous report (its harvested area stays harvested)
+  Harvested before, on this L1                    9,850   12,407.315
+  Remaining in this run, made harvested             512      120.350  (0.1 % of L1)
+```
+
+The first row is the previous report's harvested area that lies on this L1 (a row `outside this L1 (not used)`
+appears when some lies outside). The second row is the area that came out as remaining cane in this run but was
+harvested before; it is 82 now.
+
+A wrong 82 in the previous report is carried forward into every later report: correct it in the previous report's
+file first, then run Tool 2 again.
+`Settings used` shows the previous file (`Previous    : none (first report)` for report 1).
+
+Clear errors stop the run: the previous file has no `predicted` field, it is the output of this run (choose
+another output name: the previous report must stay as it is), it is the FINAL or L1 file, or it covers another place.
+A WARNING says when no harvested polygon of the previous report lies on this L1 (wrong area?).
+
 ### Geometry guarantee
 
 Every output feature is one valid 2D Polygon: no MultiPolygons, lines, points, null or empty shapes, no self-intersections (GEOS rules), no repeated vertices and no overlapping polygons.
@@ -173,6 +223,7 @@ The saved copy of the prepared L1 stays in your home folder and is shared by all
 - **Continue** after a stop, a power cut or Ctrl+C: press Enter. Finished tiles are reused.
 - **Change one late setting** (sliver size, projection, unit, output format): answer `n`, change that one value.
   Only the last step runs again, in seconds.
+- **Add or change the previous report** (Tool 2): only that step and the writing run again.
 - **New output name**: answer `n` and type the new name. The saved work of the earlier run is reused
   (`Reusing saved work from ...`).
 - **Changed the filter** (Tool 1): the tiles must be computed again. The tool asks before it does.

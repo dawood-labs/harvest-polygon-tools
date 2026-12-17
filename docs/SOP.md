@@ -111,9 +111,16 @@ python postprocess_remaining.py
 | `5) Unit for areas:` ... `Choose a number or type the name [1]:` | as in Tool 1 | 1 (acres) |
 | `6) Turn small harvested pieces that touch remaining cane into remaining cane? [Y/n]:` | `n` = keep all as 82 | yes |
 | `   Largest piece size in hectares (pieces <= this size change) [0.081 = 0.2 acres]:` | e.g. `0.2` | 0.2 acres |
+| `7) Previous report: ...` then `   Previous report result (.shp / .gpkg / .geojson, or none) [none]:` | report 1: `none`; report 2, 3 ...: the file Tool 2 wrote for the report before | a new report: the result of your last run (the line `Enter = ...` names it); else none |
 | `Start? [Y = start, e = edit the answers, c = cancel]:` | `e` (or `n`) = all the questions again, your answers as the defaults; `c` = cancel | start |
 
 Tool 2 always writes both classes (81 and 82).
+
+**Report 2, 3 ...: always give the previous report at question 7.** Reports are cumulative: what was harvested
+(82) stays harvested. Without the previous report, a small harvested piece of the report before can become
+remaining cane again (the sliver rule), and the statistics show a negative harvest. With it, every part of this
+run's remaining cane that was 82 in the previous report becomes 82 again. 81 + 82 still equals L1.
+A wrong 82 in the previous report is carried forward: correct it in the previous report's file first.
 
 Use the same L1, zone and unit as in Tool 1. The end of the run (shortened, real run):
 
@@ -134,6 +141,9 @@ Small harvested pieces (rule: 0.2 acres or smaller AND touching remaining cane)
 
 - Area check must say `OK`. If it says `CHECK`, a `WARNING: 81 + 82 differs from the area of L1 ...` line follows. Send a screenshot.
 - Small harvested pieces: small 82 pieces that touch 81 become 81. The row shows how many, and their share of L1.
+- Previous report (report 2, 3 ... only): the section `Previous report (its harvested area stays harvested)` shows
+  the harvested area of the previous report on this L1, and in the row `Remaining in this run, made harvested` how much of it
+  came out as remaining cane in this run and is harvested (82) again. `Settings used` names the previous file.
 - The `Geometry check` section is the same as in Tool 1.
 
 ## 7. Run again
@@ -145,6 +155,7 @@ Then: `Continue the last run with these settings? [Y/n]:`
 | Continue after a stop, power cut or Ctrl+C | Enter at `Continue ...` | Finished work is reused: `resuming: 722 of 2209 tiles already done` |
 | Same settings, run was finished | Enter at `Continue ...` | `The output ... was already up to date for these settings; nothing was written again.` |
 | Change only sliver size, projection, unit or format | `n`, then Enter on all, change one value | Only the last step runs, in seconds: `Setting changed: unit (acres -> hectares). Only the last step runs again.` |
+| Add or change the previous report (Tool 2) | `n`, then Enter on all, change question 7 | `A previous report is now used. Only the previous-report step and the writing run again.` |
 | Change only the output name | `n`, then type the new name | `Reusing saved work from <folder>` |
 | Change the filter (Tool 1) | `n`, then change the filter answer | `Setting changed: number of neighbours (4 -> 8). Tiles must be recomputed.` then `Discard them and recompute? [Y/n]:` Enter = yes |
 | Raster, L1 or checked file changed | Run again | `The file ... was modified since the last run (...). Tiles must be recomputed.` (Tool 2: `Inputs changed since the saved overlay: ...`) |
@@ -167,6 +178,11 @@ After `n`, every question shows your old answer in [brackets].
 | `ERROR: the output X is open in another program (...)` | File open in QGIS/ArcMap | Close it, or use another name |
 | `not enough disk space next to the output: ...` | Disk is full | Press Enter at `Choose another output path?` and pick another drive |
 | `tile ... does not fit in memory even when split; ...` | Not enough memory | Close programs. Run again |
+| `ERROR: the previous report ... has no field 'predicted' ...` | Question 7 got a file that is not a Tool 2 result | Give the file Tool 2 wrote for the report before |
+| `ERROR: the output ... would replace the previous report.` | The new output has the same name as the previous report | Choose another output name |
+| `ERROR: the previous report and the L1 layer do not cover the same place ...` | The previous report is of another area | Give the previous report of this area |
+| `WARNING: no harvested polygon of the previous report lies on this L1 ...` | The previous report does not overlap this L1 | Check it is the right file |
+| `Other classes of the previous report are not used (class: polygons - 232: 586, ...)` | Cloud or no-data polygons in the previous report | Nothing: only 82 counts as harvested |
 
 ## 9. Good to know
 - Saved work: the folder `<output name>_work` sits next to each output (size is in the RESULT). Delete it when no run is active; `--clean` does it for you.
@@ -186,7 +202,9 @@ After `n`, every question shows your old answer in [brackets].
 python preprocess_classified.py --raster C:\work\report1\classified.tif --l1 D:\data\L1.shp --out C:\work\report1\remaining_cane.shp --min-acres 0.2 --utm 47N --neighbors 4
 python postprocess_remaining.py --final C:\work\report1\checked.shp --l1 D:\data\L1.shp --out C:\work\report1\final.shp --sliver-acres 0.2 --utm 47N
 python postprocess_remaining.py --final C:\work\report1\checked.gpkg --l1 D:\data\L1.gpkg --l1-layer fields --out C:\work\report1\final.geojson --unit rai --utm 47N
+python postprocess_remaining.py --final C:\work\report2\checked.shp --l1 D:\data\L1.shp --out C:\work\report2\final.shp --utm 47N --previous C:\work\report1\final.shp
 ```
+The last line is report 2: `--previous` is the result of report 1 (`--previous-layer NAME` for a GeoPackage with several layers).
 `--min-acres` / `--sliver-acres` are always acres. `--min-area` / `--sliver-area` are in the `--unit`. Exit code 3 = the geometry check found a problem.
 
 ## 11. Tool 3 - statistics workbook

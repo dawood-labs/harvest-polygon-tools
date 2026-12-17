@@ -35,6 +35,13 @@ Steps (same result as the model)
      of the union of L1; a difference above numerical noise (half of the last decimal shown, the
      noise pieces removed and one millionth of the area) is a CHECK. The sum of the rounded area
      column is shown with the change made by the rounding.
+  7b. Previous report (optional, --previous; leave it out for the first report): the result of the
+     previous report (this tool's output, field predicted). Reports are cumulative, so harvested area
+     never goes back to remaining cane: after the sliver rule, every remaining (81) polygon is cut by the
+     previous report's harvested (82) polygons and the shared area becomes 82 (the new 82 pieces and the
+     82 polygons they touch are dissolved). Previous 82 outside this L1 is not used; other classes of the
+     previous report (81, cloud, no data) are not used. Parts narrower than 1 cm on average (two layers
+     whose edges do not match exactly) are not moved, so no slivers are made; 81 + 82 stays L1.
   8. Quality gate before writing and a check of the saved file (read back), as in
      preprocess_classified.py: single valid 2D polygons only, no null / empty / zero-area shapes,
      no repeated vertices, no overlaps (same class: dissolved; 81 and 82: 81 wins). Exit code 3
@@ -52,11 +59,11 @@ the number of chunks in parallel; --processes / --threads fix the layout. Each f
 saved in <output stem>_work/, so an interrupted run resumes where it stopped. The repaired copies
 of the inputs that only the overlay stage reads are deleted as soon as that stage is saved.
 Stage caches: changing only the sliver rule, its size or the projection reruns only the
-classification stage; changing only the unit, the classes to write or the output format reruns only
-the writing. Question mode always writes both classes (--classes is for flag mode). A run with a new
-output name reads the saved stages of the previous run in place (nothing there is changed) when its
-inputs and stage settings match. The work folder holds a marker file; the script only ever deletes
-its own files.
+classification stage; adding or changing the previous report reruns only that step and the writing;
+changing only the unit, the classes to write or the output format reruns only the writing. Question
+mode always writes both classes (--classes is for flag mode). A run with a new output name reads the
+saved stages of the previous run in place (nothing there is changed) when its inputs and stage
+settings match. The work folder holds a marker file; the script only ever deletes its own files.
 
 Run without arguments (or with --ask) for a question-and-answer mode; all choices are also
 available as flags:
@@ -64,7 +71,7 @@ available as flags:
         [--unit acres|hectares|rai|m2|km2] [--sliver-area A] [--final-layer NAME] [--l1-layer NAME]
         [--no-sliver-rule] [--classes both|81|82] [--utm 47N | EPSG:32647] [--allow-non-utm]
         [--assume-crs] [--workers N] [--processes P] [--threads T] [--max-memory-gb G]
-        [--memory-buffer-gb B] [--clean] [--summary-line]
+        [--memory-buffer-gb B] [--clean] [--summary-line] [--previous prev_result.shp] [--previous-layer NAME]
 """
 import argparse
 import json
@@ -94,6 +101,8 @@ import shapely  # noqa: E402
 from shapely import STRtree  # noqa: E402
 
 CACHE_VERSION = 2                     # bump whenever saved chunk results change meaning
+PREV_VERSION = 2                      # bump whenever the previous-report step changes its result
+SLIVER_TOLS = 10                      # previous-report step: parts narrower than 10 x tolerance are slivers
 WRITE_VERSION = 2                     # bump whenever the writing step changes the saved file
 SEGMENT_M = 25.0                      # longest edge (metres) before the projection to EPSG:4326, see densify
 FINE_SEGMENT_M = 5.0                  # ... for a polygon that is invalid after the projection, see fix_projected
@@ -109,7 +118,7 @@ WORKER_BASE_BYTES = pc.WORKER_BASE_BYTES
 MARKER = "postprocess_remaining.workfolder"
 LOCK = pc.LOCK
 CLASS_CHOICES = {"both": (REMAIN, HARVEST), "81": (REMAIN,), "82": (HARVEST,)}
-_OURS = re.compile(r"^(manifest\.json|chunks\.bin|clusters\.bin|classified\.bin|"
+_OURS = re.compile(r"^(manifest\.json|chunks\.bin|clusters\.bin|classified\.bin|classified_prev\.bin|"
                    r"(l1|final)_valid(\.tmp)?\.gpkg(-wal|-shm|-journal)?)(\.tmp)?$")
 _CHUNK = re.compile(r"^c\d{6}\.s[12](\.tmp)?$")
 _VALID = re.compile(r"^(l1|final)_valid(\.tmp)?\.gpkg(-wal|-shm|-journal)?(\.tmp)?$")
@@ -527,6 +536,280 @@ def trim_harvested(g81, g82, l82, tol):
     return np.concatenate(gs), np.concatenate(ls), len(hit)
 
 
+# ---------------------------------------------------------------- previous report (harvested stays harvested)
+def _class_code(v):
+    """82, 81, 232 ... from a class value of any field type (82, 82.0, '82'); None when it is no number."""
+    try:
+        f = float(str(v).strip())
+    except (TypeError, ValueError):
+        return None
+    return int(f) if np.isfinite(f) and f == int(f) else None
+
+
+def read_previous(path, wcrs, workers=1, assume_crs=False):
+    """Harvested (82) polygons of the previous report in the working CRS: polygon parts only, invalid
+    shapes repaired, multi-parts split. Returns (polygons, info) - info: polygon counts, area in acres,
+    the other classes found and what was repaired."""
+    path = Path(path)
+    try:
+        info = pc.vector_info(path)
+    except Exception as e:
+        raise UserError(f"cannot read the previous report {path.name}: {e}")
+    names = [str(n) for n in info.get("fields", [])]
+    cf = next((n for n in names if n.casefold() == "predicted"), None)
+    if cf is None:
+        raise UserError(f"the previous report {path.name} has no field 'predicted', so its harvested area (82) "
+                        f"cannot be found. Give the result file of the previous report (made by this tool), or "
+                        f"leave the previous report out for the first report.")
+    try:
+        meta, _, wkb, fd = pc.vector_read(path, read_geometry=True, columns=[cf])
+    except Exception as e:
+        raise UserError(f"cannot read the previous report {path.name}: {str(e).splitlines()[0][:200]}")
+    codes = np.array([_class_code(v) for v in fd[0]], dtype=object) if len(fd) else np.zeros(0, dtype=object)
+    is82 = np.array([c == HARVEST for c in codes], dtype=bool)
+    others = {}
+    for c in codes[~is82]:
+        if c == REMAIN:
+            continue
+        k = "no value" if c is None else str(c)
+        others[k] = others.get(k, 0) + 1
+    crs = meta.get("crs") or ("EPSG:4326" if pc.is_geojson(path) else None)
+    if crs is None and not assume_crs:
+        raise UserError(f"the previous report {path.name} has no coordinate system (.prj missing). Add one, or add "
+                        f"--assume-crs to treat it as being in the coordinate system of L1")
+    g, bad = pc.from_wkb_safe(wkb[is82]) if is82.any() else (empty(), 0)
+    rep = {"unreadable": bad} if bad else {}
+    keep = ~shapely.is_missing(g)
+    keep[keep] = ~shapely.is_empty(g[keep])
+    if crs and keep.any() and pyproj.CRS(crs) != pyproj.CRS(wcrs):
+        g = g.copy()
+        g[keep] = pc.project_geoms(g[keep], crs, wcrs, workers)
+    g = pc.clean_polygons(g, workers, rep)[0] if len(g) else empty()
+    return g, {"rows": int(len(codes)), "rows82": int(is82.sum()), "others": others, "repairs": rep,
+               "crs_other": bool(crs) and pyproj.CRS(crs) != pyproj.CRS(wcrs)}
+
+
+def _real_parts(geoms, tol, wcrs, area_crs):
+    """True for the parts that are real area, False for slivers: below NOISE_M2, or on average narrower than
+    SLIVER_TOLS x the tolerance (1 cm in metres): such a part comes from two layers whose edges do not
+    match exactly (other vertices, a projection round trip), not from a real piece of the field."""
+    if len(geoms) == 0:
+        return np.zeros(0, dtype=bool)
+    per = shapely.length(geoms)
+    width = np.divide(2 * shapely.area(geoms), per, out=np.zeros(len(geoms)), where=per > 0)
+    return (area_m2(geoms, wcrs, area_crs) >= NOISE_M2) & (width >= SLIVER_TOLS * tol)
+
+
+def _vmap(ex, workers, fn, *arrays):
+    """fn over equal-length geometry arrays, in parallel threads (shapely frees the GIL); one result array."""
+    n = len(arrays[0])
+    if n == 0:
+        return np.zeros(0, dtype=object)
+    ixs = [ix for ix in np.array_split(np.arange(n), max(1, min(n // 64, workers * 4))) if len(ix)]
+    return np.concatenate(list(ex.map(lambda ix: fn(*(x[ix] for x in arrays)), ixs)))
+
+
+def _fit_to(U, P, tol):
+    """U with its vertices moved onto the vertices and edges of P where they are within SLIVER_TOLS x the
+    tolerance (1 cm): the edges of the previous report then run exactly along the edges of this run, so
+    the cut makes no hairline slivers or spikes (they could cross themselves after the projection to
+    EPSG:4326). U was simplified by the tolerance before (extra vertices of a projection removed).
+    Snapping can break a shape (a hole that touches the outline): then, or when the area changes by more
+    than 1 cm along the outline, the unsnapped U is kept (never repaired: a repair can drop a hole and
+    make cane that was never harvested look harvested)."""
+    m = 2 * SLIVER_TOLS * tol                # only the part of P near U (a big field: far fewer vertices);
+    b = shapely.bounds(U)                      # the clip edges lie beyond the snap distance from U
+    near = P.copy()
+    big = shapely.get_num_coordinates(P) > 2000
+    if big.any():
+        box = shapely.box(b[big, 0] - m, b[big, 1] - m, b[big, 2] + m, b[big, 3] + m)
+        try:
+            near[big] = shapely.intersection(P[big], box)
+        except shapely.errors.GEOSException:
+            pass
+    try:
+        s = shapely.snap(U, near, SLIVER_TOLS * tol)
+    except shapely.errors.GEOSException:
+        return U
+    ok = shapely.is_valid(s) & np.isin(shapely.get_type_id(s), (3, 6))
+    ok &= np.abs(shapely.area(s) - shapely.area(U)) <= SLIVER_TOLS * tol * shapely.length(U)
+    return np.where(ok, s, U)
+
+
+def _cut(op, P, U, tol):
+    try:
+        return op(P, U)
+    except shapely.errors.GEOSException:
+        return np.array([_overlay(op, p, u, tol) for p, u in zip(P, U)], dtype=object)
+
+
+def _parts(g):
+    """Polygon parts of each geometry and the row each part comes from."""
+    parts, ix = shapely.get_parts(g, return_index=True)
+    m = (shapely.get_type_id(parts) == 3) & ~shapely.is_empty(parts)
+    if (~m).any():                         # collections: their polygon parts
+        sub, si = shapely.get_parts(parts[~m], return_index=True)
+        sm = (shapely.get_type_id(sub) == 3) & ~shapely.is_empty(sub)
+        parts = np.concatenate([parts[m], sub[sm]])
+        ix = np.concatenate([ix[m], ix[~m][si[sm]]])
+    return parts, ix
+
+
+def split_by_previous(P, U, tol, wcrs, area_crs, ex, workers):
+    """Remaining (81) polygons P against U, for each the union of the previous harvested polygons it shares
+    area with. Per polygon: (parts that stay 81, parts that become 82), or None when no real part changes.
+    U is first fitted to the edges of P (_fit_to). The 81 parts are P minus U (slivers of the cut joined
+    to them, slivers of the rest given to 82); the 82 part is then P minus those 81 parts, so 81 and 82
+    share the same vertices along the cut (no hairline overlap) and together cover P.
+    Returns (results, U fitted)."""
+    out = [None] * len(P)
+    if len(P) == 0:
+        return out, U
+    U = _vmap(ex, workers, lambda u, p: _fit_to(u, p, tol), U, P)
+    cut, ci = _parts(_vmap(ex, workers, lambda p, u: _cut(shapely.intersection, p, u, tol), P, U))
+    real = _real_parts(cut, tol, wcrs, area_crs)
+    rows = np.unique(ci[real])
+    if len(rows) == 0:
+        return out, U
+    rem, ri = _parts(_vmap(ex, workers, lambda p, u: _cut(shapely.difference, p, u, tol), P[rows], U[rows]))
+    ri = rows[ri]
+    keep = _real_parts(rem, tol, wcrs, area_crs)
+    g81s = {}
+    for r in rows:
+        mc, mr = ci == r, ri == r
+        g81 = rem[mr & keep]
+        if len(g81):                       # slivers of the cut stay remaining
+            g81s[r] = np.concatenate([g81, cut[mc & ~real]])
+        else:                              # nothing real stays remaining: all of P becomes 82
+            out[r] = (empty(), np.array([P[r]], dtype=object))
+    if g81s:
+        rr = np.array(sorted(g81s), dtype=np.int64)
+        g81u = np.empty(len(rr), dtype=object)
+        g81u[:] = list(ex.map(lambda r: _union(g81s[r], tol), rr))
+        g82, i82 = _parts(_vmap(ex, workers, lambda p, q: _cut(shapely.difference, p, q, tol), P[rr], g81u))
+        g81p, i81 = _parts(g81u)
+        for k, r in enumerate(rr):
+            out[r] = (g81p[i81 == k], g82[i82 == k])
+    return out, U
+
+
+def apply_previous(classified, prev, dst, wcrs, area_crs, tol, workers, budget=None):
+    """Every remaining (81) polygon is cut by the harvested (82) polygons of the previous report: the area
+    they share becomes 82 (harvested area never returns to remaining cane). The new 82 pieces and the 82
+    polygons they touch are dissolved again. The result is saved like classified.bin (dst).
+    Returns the counts of this step."""
+    st = {"prev_polys": 0, "prev_acres": float(area_m2(prev, wcrs, area_crs).sum()) / ACRE_M2,
+          "prev_outside": 0, "prev_changed": 0, "prev_pieces": 0, "prev_acres_moved": 0.0, "prev_acres_in": 0.0,
+          "guard_pieces": 0, "guard_acres": 0.0}
+    ex = ThreadPoolExecutor(max(1, workers))
+    try:
+        if len(prev):    # vertices that only follow a projected line (densified edges) are not real corners
+            prev = _vmap(ex, workers, lambda x: shapely.simplify(x, tol, preserve_topology=True), prev)
+            bad = ~shapely.is_valid(prev)
+            if bad.any():
+                prev[bad] = shapely.make_valid(prev[bad])
+            prev = pc.polys_only(prev)
+        st["prev_polys"] = int(len(prev))
+        tree = STRtree(prev) if len(prev) else None
+        inside = np.zeros(len(prev), dtype=bool)
+        hit_g, hit_u, hit_at = [], [], []             # 81 polygons that share area with previous 82
+        in_m2 = 0.0
+        for ci, d in enumerate(pc._iter_chunks(classified)):
+            if tree is None or len(d["wkb"]) == 0:
+                continue
+            g = shapely.from_wkb(d["wkb"])
+            a, b = tree.query(g, predicate="intersects")
+            if len(a) == 0:
+                continue
+            parts = np.array_split(np.arange(len(a)), max(1, min(len(a) // 500, workers * 4)))
+            ov = np.concatenate(list(ex.map(lambda ix: shapely.relate_pattern(g[a[ix]], prev[b[ix]], "T********"),
+                                            parts)))
+            a, b = a[ov], b[ov]                   # shared area, not only a shared edge
+            inside[b] = True
+            if len(a):                            # previous harvest on this L1 (output polygons never overlap)
+                inter = _vmap(ex, workers, shapely.intersection, g[a], prev[b])
+                in_m2 += float(area_m2(inter, wcrs, area_crs).sum())
+            a81 = d["cls"][a] == REMAIN
+            a, b = a[a81], b[a81]
+            if len(a) == 0:
+                continue
+            order = np.argsort(a, kind="stable")
+            a, b = a[order], b[order]
+            rows, start = np.unique(a, return_index=True)
+            for row, grp in zip(rows, np.split(b, start[1:])):
+                hit_g.append(g[row])
+                hit_u.append(grp)
+                hit_at.append((ci, int(row)))
+        st["prev_outside"] = int((~inside).sum())
+        one = np.array([len(u) == 1 for u in hit_u], dtype=bool)
+        U = np.empty(len(hit_u), dtype=object)
+        U[one] = prev[[int(u[0]) for u, o in zip(hit_u, one) if o]] if one.any() else U[one]
+        many = np.flatnonzero(~one)
+        if len(many):
+            U[many] = list(ex.map(lambda k: _union(prev[hit_u[k]], tol), many))
+        st["prev_acres_in"] = in_m2 / ACRE_M2
+        res, _ = split_by_previous(np.array(hit_g, dtype=object), U, tol, wcrs, area_crs, ex, workers)
+        # guard: every new 82 piece must lie inside the previous harvest (+ the snap distance)
+        rows = [k for k, r in enumerate(res) if r is not None and len(r[1])]
+        if rows:
+            pieces = np.concatenate([res[k][1] for k in rows])
+            owner = np.repeat(np.arange(len(rows)), [len(res[k][1]) for k in rows])
+            ub = _vmap(ex, workers, lambda u: shapely.buffer(u, 2 * SLIVER_TOLS * tol, quad_segs=2), U[rows])
+            extra = area_m2(_vmap(ex, workers, lambda x, y: _cut(shapely.difference, x, y, tol), pieces, ub[owner]),
+                            wcrs, area_crs)
+            bad = extra > NOISE_M2
+            st["guard_pieces"], st["guard_acres"] = int(bad.sum()), float(extra[bad].sum()) / ACRE_M2
+    finally:
+        ex.shutdown()
+    changed = {at: r for at, r in zip(hit_at, res) if r is not None}
+    new82 = np.concatenate([r[1] for r in changed.values()]) if changed else empty()
+    st["prev_changed"], st["prev_pieces"] = len(changed), int(len(new82))
+    st["prev_acres_moved"] = float(area_m2(new82, wcrs, area_crs).sum()) / ACRE_M2
+    tree82 = STRtree(new82) if len(new82) else None
+    acc = {REMAIN: [0, 0.0], HARVEST: [0, 0.0]}
+    noise = [0]
+    pulled = []
+    import pickle
+
+    def dump(fh, wkb, cls, m2):
+        ok = m2 >= NOISE_M2
+        noise[0] += int((~ok).sum())
+        wkb, cls, m2 = wkb[ok], cls[ok], m2[ok]
+        for c in (REMAIN, HARVEST):
+            acc[c][0] += int((cls == c).sum())
+            acc[c][1] += float(m2[cls == c].sum()) / ACRE_M2
+        if len(wkb):
+            pickle.dump({"wkb": wkb, "cls": cls, "m2": m2}, fh, protocol=4)
+
+    tmp = Path(str(dst) + ".tmp")
+    with open(tmp, "wb") as fh:
+        for ci, d in enumerate(pc._iter_chunks(classified)):
+            keep = np.ones(len(d["wkb"]), dtype=bool)
+            rows81 = [row for (c, row) in changed if c == ci]
+            keep[rows81] = False
+            if tree82 is not None:             # 82 polygons next to a new 82 piece: dissolved with it below
+                i82 = np.flatnonzero(d["cls"] == HARVEST)
+                if len(i82):
+                    g82 = shapely.from_wkb(d["wkb"][i82])
+                    near = np.unique(tree82.query(g82, predicate="dwithin", distance=tol)[0])
+                    if len(near):
+                        pulled.append(g82[near])
+                        keep[i82[near]] = False
+            dump(fh, d["wkb"][keep], d["cls"][keep], d["m2"][keep])
+            if rows81:
+                g81 = np.concatenate([changed[(ci, row)][0] for row in rows81])
+                if len(g81):
+                    dump(fh, pc.to_wkb(g81), np.full(len(g81), REMAIN, dtype=np.int32), area_m2(g81, wcrs, area_crs))
+        grp = np.concatenate([new82] + pulled) if len(new82) else empty()
+        if len(grp):
+            g82 = dissolve(grp, np.arange(len(grp), dtype=np.int64), tol, workers, "82", budget)
+            dump(fh, pc.to_wkb(g82), np.full(len(g82), HARVEST, dtype=np.int32), area_m2(g82, wcrs, area_crs))
+    os.replace(tmp, dst)
+    st.update(n81=acc[REMAIN][0], acres81=acc[REMAIN][1], n82=acc[HARVEST][0], acres82=acc[HARVEST][1],
+              prev_noise=noise[0])
+    return st
+
+
 # ---------------------------------------------------------------- work folder
 def open_work(work):
     work = Path(work)
@@ -568,8 +851,9 @@ def clean_work(work, stage=1, remove_folder=False):
         return
     if stage <= 2:
         _clean_dir(work / "s2")
-        if (work / "classified.bin").exists():
-            (work / "classified.bin").unlink()
+        for name in ("classified.bin", "classified_prev.bin"):
+            if (work / name).exists():
+                (work / name).unlink()
     if stage <= 1:
         _clean_dir(work / "s1")
         for f in list(work.iterdir()):
@@ -712,20 +996,29 @@ def load_last_run():
     return d if d and d.get("final") and d.get("l1") and d.get("out") else None
 
 
-def stage_keys(final_path, l1_path, out, area_crs, a):
-    """Cache keys: overlay = inputs only; classes = + projection and sliver rule; write = + classes, output."""
+def stage_keys(final_path, l1_path, out, area_crs, a, prev=None):
+    """Cache keys: overlay = inputs only; classes = + projection and sliver rule; previous-report step =
+    classes + the previous report; write = + classes, output (+ the previous report, only when one is
+    given: a run without it keeps the keys of earlier versions). Returns (k1, k2, k3, kp or None)."""
     k1 = {"version": CACHE_VERSION, "final": pc._file_sig(final_path, "l1"), "l1": pc._file_sig(l1_path, "l1"),
           "assume_crs": bool(a["assume_crs"])}
     k2 = {"overlay": pc._hash(k1), "epsg": area_crs.to_epsg() or area_crs.to_wkt(), "rule": bool(a["rule"]),
           "sliver_acres": a["sliver_acres"] if a["rule"] else None}
     k3 = {"version": WRITE_VERSION, "classes": a["classes"], "out": str(Path(out).resolve()),
           "classes_key": pc._hash(k2), "unit": pc.get_unit(a.get("unit")).key}
-    return k1, k2, k3
+    kp = None
+    if prev is not None:
+        kp = {"version": PREV_VERSION, "classes_key": pc._hash(k2), "previous": pc._file_sig(prev, "l1"),
+              "assume_crs": bool(a["assume_crs"])}
+        k3["previous"] = kp["previous"]
+        k3["previous_step"] = pc._hash(kp)          # also changes with PREV_VERSION
+    return k1, k2, k3, kp
 
 
 KEY_NAMES = {"classes": "classes", "classes_key": "classification", "out": "output file", "final": "FINAL file",
              "l1": "L1 file", "assume_crs": "assume coordinate system", "epsg": "projection",
-             "rule": "sliver rule", "sliver_acres": "sliver size", "overlay": "overlay stage", "unit": "unit"}
+             "rule": "sliver rule", "sliver_acres": "sliver size", "overlay": "overlay stage", "unit": "unit",
+             "previous": "previous report", "previous_step": "previous-report step"}
 
 
 def describe_changes(old, new):
@@ -736,10 +1029,12 @@ def describe_changes(old, new):
 def run(final, l1_path, out, sliver_acres=0.2, rule=True, utm=None, classes="both", workers=None,
         max_memory_gb=None, memory_buffer_gb=None, clean=False, allow_non_utm=False, assume_crs=False,
         max_chunk_polygons=None, summary_line=False, processes=None, threads=None, memory_mode=None, unit=None,
-        final_layer=None, l1_layer=None):
+        final_layer=None, l1_layer=None, prev=None, prev_layer=None):
     """sliver_acres is the sliver size in acres (the physical size); unit = unit of the area field and of
-    everything shown (default acres)."""
+    everything shown (default acres). prev = the result of the previous report (None for the first
+    report): its harvested (82) area stays harvested in this report."""
     final, l1_path, out = Path(final).resolve(), Path(l1_path).resolve(), Path(out).resolve()
+    prev = Path(prev).resolve() if prev not in (None, "") else None
     unit = pc.get_unit(unit)
     pc.start_clock()
     if out.suffix.lower() not in pc.VECTOR_EXTS:
@@ -751,7 +1046,18 @@ def run(final, l1_path, out, sliver_acres=0.2, rule=True, utm=None, classes="bot
     if classes not in CLASS_CHOICES:
         raise UserError("classes must be both, 81 or 82")
     layers = {}
-    for p, what, flag, lay in ((final, "FINAL", "--final-layer", final_layer), (l1_path, "L1", "--l1-layer", l1_layer)):
+    roles = [(final, "FINAL", "--final-layer", final_layer), (l1_path, "L1", "--l1-layer", l1_layer)]
+    if prev is not None:
+        if not prev.is_file():
+            raise UserError(f"previous report not found: {prev}")
+        if prev == out:
+            raise UserError(f"the output {out.name} would replace the previous report. Choose another output name: "
+                            f"the previous report must stay as it is.")
+        if prev in (final, l1_path):
+            raise UserError(f"the previous report {prev.name} is the same file as the "
+                            f"{'FINAL' if prev == final else 'L1'} layer. Give the result file of the previous report.")
+        roles.append((prev, "previous report", "--previous-layer", prev_layer))
+    for p, what, flag, lay in roles:
         if p.suffix.lower() not in pc.VECTOR_EXTS:
             raise UserError(f"the {what} layer must be a vector file. {pc.FORMAT_HINT}")
         layers[what] = pc.choose_layer(p, lay, what, flag)
@@ -786,6 +1092,16 @@ def run(final, l1_path, out, sliver_acres=0.2, rule=True, utm=None, classes="bot
     if fb is not None:
         pc.check_degrees("FINAL layer", final.name, fcrs, fb, declared=bool(layer_crs(final)))
         pc.check_same_place("FINAL layer", final.name, fcrs, fb, "L1 layer", l1_path.name, lcrs, bounds)
+    if prev is not None:
+        pcrs = layer_crs(prev) or (wcrs if assume_crs else None)
+        if pcrs is None:
+            raise UserError(f"the previous report {prev.name} has no coordinate system (.prj missing). Add one, or "
+                            f"add --assume-crs to treat it as being in the coordinate system of L1")
+        pb = l1_bounds(prev)
+        if pb is None:
+            raise UserError(f"the previous report {prev.name} has no polygons")
+        pc.check_degrees("previous report", prev.name, pcrs, pb, declared=bool(layer_crs(prev)))
+        pc.check_same_place("previous report", prev.name, pcrs, pb, "L1 layer", l1_path.name, lcrs, bounds)
     area_crs = pc.resolve_area_crs(utm, lcrs, bounds, allow_non_utm)
     bad = pc.locked_outputs(out)
     if bad:
@@ -799,7 +1115,8 @@ def run(final, l1_path, out, sliver_acres=0.2, rule=True, utm=None, classes="bot
             "utm": f"EPSG:{area_crs.to_epsg()}" if area_crs.to_epsg() else area_crs.to_wkt(),
             "work": str(work), "data_work": str(work), "answers": ans, "started": time.strftime("%Y-%m-%d %H:%M:%S"),
             "status": "running", "progress": "starting", "pid": os.getpid(), "allow_non_utm": bool(allow_non_utm),
-            "final_layer": layers["FINAL"], "l1_layer": layers["L1"]}
+            "final_layer": layers["FINAL"], "l1_layer": layers["L1"],
+            "prev": str(prev) if prev is not None else None, "prev_layer": layers.get("previous report")}
     save_last_run(last)
 
     def progress(msg, status="running", data_work=None):
@@ -813,7 +1130,7 @@ def run(final, l1_path, out, sliver_acres=0.2, rule=True, utm=None, classes="bot
     try:
         result = _run_locked(final, l1_path, out, work, wcrs, area_crs, ans, workers, max_memory_gb,
                              memory_buffer_gb, clean, progress, max_chunk_polygons, summary_line,
-                             processes, threads, prev_last, memory_mode)
+                             processes, threads, prev_last, memory_mode, prev)
     except KeyboardInterrupt:
         pc.release_lock(lock)
         pc.release_foreign_locks()
@@ -841,9 +1158,10 @@ def _read_manifest(path):
 
 def _run_locked(final, l1_path, out, work, wcrs, area_crs, ans, workers, max_memory_gb, memory_buffer_gb,
                 clean, progress, max_chunk_polygons, summary_line=False, processes=None, threads=None,
-                prev_last=None, memory_mode=None):
-    k1i, k2i, k3i = stage_keys(final, l1_path, out, area_crs, ans)
+                prev_last=None, memory_mode=None, prev=None):
+    k1i, k2i, k3i, kpi = stage_keys(final, l1_path, out, area_crs, ans, prev)
     k1, k2, k3 = pc._hash(k1i), pc._hash(k2i), pc._hash(k3i)
+    kp = pc._hash(kpi) if kpi else None
     man_path = work / "manifest.json"
     man = _read_manifest(man_path) if man_path.exists() else None
     if man is None or man.get("k1") != k1:
@@ -896,10 +1214,12 @@ def _run_locked(final, l1_path, out, work, wcrs, area_crs, ans, workers, max_mem
     stage("plan", "plan (inputs and work folder checked)")
 
     # ---- nothing to do: the output is up to date
-    if man.get("k3") == k3 and out.exists() and man.get("stats") and man.get("out_sig") == pc._file_sig(out, "l1"):
+    if man.get("k3") == k3 and out.exists() and man.get("stats") and man.get("out_sig") == pc._file_sig(out, "l1") \
+            and (kp is None or (man.get("kp") == kp and man.get("prev_stats"))):
         print(f"The output {out.name} was already up to date for these settings; nothing was written again.")
         progress("finished (up to date)", "finished")
-        return _finish(man["stats"], man.get("written_stats", {}), ans, out, work, clean, times, notes,
+        shown = man.get("prev_stats") if kp else man["stats"]
+        return _finish(shown or man["stats"], man.get("written_stats", {}), ans, out, work, clean, times, notes,
                        area_crs, summary_line)
 
     # ---- where the saved stage results are: this folder, or the folder of an earlier run
@@ -932,6 +1252,9 @@ def _run_locked(final, l1_path, out, work, wcrs, area_crs, ans, workers, max_mem
                         continue
                 classified, stats, have_classes = c / "classified.bin", sman["stats"], True
                 break
+    if have_classes and classified.parent != work and man.get("k2") != k2:
+        man["k2"], man["k2_items"] = k2, k2i      # this folder's later steps (previous report) belong to these classes
+        pc._write_json(man_path, man)
     home = src or work                     # folder that holds chunks.bin, clusters.bin and s1/
     s1 = home / "s1"
     chunks_bin = home / "chunks.bin"
@@ -998,8 +1321,8 @@ def _run_locked(final, l1_path, out, work, wcrs, area_crs, ans, workers, max_mem
     if not have_classes:
         cinfo = pc._load(chunks_bin)
         man["k2"], man["k2_items"] = k2, k2i
-        man.pop("k3", None)
-        man.pop("stats", None)
+        for k in ("k3", "stats", "kp", "kp_items", "prev_stats"):
+            man.pop(k, None)
         pc._write_json(man_path, man)
         s2 = work / "s2"
         s2.mkdir(exist_ok=True)
@@ -1019,20 +1342,55 @@ def _run_locked(final, l1_path, out, work, wcrs, area_crs, ans, workers, max_mem
     elif classified.parent == work:
         why = []
         if man.get("k3_items") and man.get("k3") != k3:
-            why = pc.explain_changes(man["k3_items"], k3i, KEY_NAMES)[1]
+            old = man["k3_items"]
+            skip = ("previous", "previous_step")
+            why = pc.explain_changes({k: v for k, v in old.items() if k not in skip},
+                                     {k: v for k, v in k3i.items() if k not in skip}, KEY_NAMES)[1]
+            if "previous" in old and "previous" in k3i:
+                why += pc.explain_changes({"version": 1, "previous": old["previous"]},
+                                          {"version": 1, "previous": k3i["previous"]}, KEY_NAMES)[1]
+            elif "previous" in k3i:
+                why.append("A previous report is now used.")
+            elif "previous" in old:
+                why.append("No previous report is used now.")
         if why:
-            print(" ".join(why) + " Only the last step runs again.")
+            print(" ".join(why) + (" Only the previous-report step and the writing run again."
+                                   if kp is not None and man.get("kp") != kp else " Only the last step runs again."))
         print("reusing the saved classes (stage 2)")
+
+    # ---- previous report: its harvested area stays harvested (only when one is given)
+    source, stats2 = classified, stats         # stats2: the classes stage alone (saved as such)
+    if kp is not None:
+        prev_bin = work / "classified_prev.bin"
+        if man.get("kp") == kp and prev_bin.exists() and man.get("prev_stats"):
+            print("reusing the saved previous-report step")
+            stats = man["prev_stats"]
+        else:
+            progress("previous report")
+            pg, pinfo = read_previous(prev, wcrs, want, ans["assume_crs"])
+            if pc.input_note("previous report", pinfo["repairs"]):
+                print(f"NOTE: {pc.input_note('previous report', pinfo['repairs'])}")
+            pst = apply_previous(classified, pg, prev_bin, wcrs, area_crs, tol, want, budget)
+            stats = dict(stats, n81=pst["n81"], acres81=pst["acres81"], n82=pst["n82"], acres82=pst["acres82"],
+                         noise=stats.get("noise", 0) + pst["prev_noise"],
+                         prev=dict({k: v for k, v in pst.items() if k.startswith(("prev_", "guard_"))}, file=str(prev),
+                                   rows=pinfo["rows"], rows82=pinfo["rows82"], others=pinfo["others"]))
+            man["kp"], man["kp_items"], man["prev_stats"] = kp, kpi, stats
+            pc._write_json(man_path, man)
+            p = stats["prev"]
+            stage("prev", f"previous report: {p['prev_acres_moved']:,.3f} acres of its harvested area were remaining "
+                          f"cane in this run and are harvested again ({pc.plural(p['prev_changed'], 'polygon')} cut)")
+        source = prev_bin
 
     # ---- stage 3: write
     progress("writing output")
-    wst, written, note = write_output(classified, out, wcrs, CLASS_CHOICES[ans["classes"]], want, unit=ans.get("unit"),
+    wst, written, note = write_output(source, out, wcrs, CLASS_CHOICES[ans["classes"]], want, unit=ans.get("unit"),
                                       area_crs=area_crs)
     stage("write", f"stage 3 write {written}")
     if note:
         notes.append(note)
     if written == out:
-        man["k3"], man["k3_items"], man["written_stats"], man["stats"] = k3, k3i, wst, stats
+        man["k3"], man["k3_items"], man["written_stats"], man["stats"] = k3, k3i, wst, stats2
         man["out_sig"] = pc._file_sig(out, "l1")      # "up to date" only while the file is the one written here
         pc._write_json(man_path, man)
     return _finish(stats, wst, ans, written, work, clean, times, notes, area_crs, summary_line,
@@ -1439,6 +1797,15 @@ def _summary_lines(st, wst, ans):
     print(f"SUMMARY class 81: {st['n81']:,} polygons, {a81:,.{d}f} {w} | class 82: {st['n82']:,} polygons, "
           f"{a82:,.{d}f} {w} | 81 + 82 = {a81 + a82:,.{d}f} {w} | union of L1 = {ul:,.{d}f} {w} | "
           f"difference {diff:,.{d}f} {w} ({pct:.4f} %)")
+    p = st.get("prev")
+    if p:
+        print(f"SUMMARY previous_report={p['file']} harvested_in_previous={p['prev_polys']:,} "
+              f"({f(p['prev_acres']):,.{d}f} {w}; on L1 {f(p.get('prev_acres_in', p['prev_acres'])):,.{d}f} {w}) "
+              f"new_82_outside_previous={p.get('guard_pieces', 0)} kept_harvested={p['prev_changed']:,} polygons cut, "
+              f"{f(p['prev_acres_moved']):,.{d}f} {w} moved from 81 to 82 "
+              f"previous_harvested_outside_L1={p['prev_outside']:,}")
+    else:
+        print("SUMMARY previous_report=none")
     if wst:
         c81, c82 = wst.get("col81", wst["acres81"]), wst.get("col82", wst["acres82"])
         print(f"SUMMARY written ({ans['classes']}): {wst['count']:,} polygons "
@@ -1521,8 +1888,40 @@ def print_summary(st, wst, ans, out=None, work=None, clean=False, times=None, no
                     f"({pc.pct_text(st['absorbed_acres'], ul)} % of L1)"), noise])]
     else:
         small = [("Cleaning (sliver rule is off)", [noise])]
+    p = st.get("prev")
+    if p:
+        moved = p["prev_acres_moved"]
+        a_in = p.get("prev_acres_in", p["prev_acres"])
+        rows = [("  Harvested before, on this L1", n(p["prev_polys"] - p["prev_outside"]), ac(a_in)),
+                ("  Remaining in this run, made harvested", n(p["prev_changed"]), ac(moved),
+                 f"({pc.pct_text(moved, ul)} % of L1)")]
+        if p["prev_outside"] or p["prev_acres"] - a_in > 0.0005:
+            rows.insert(1, ("  Harvested before, outside this L1 (not used)", n(p["prev_outside"]),
+                            ac(max(p["prev_acres"] - a_in, 0.0))))
+        if p.get("guard_pieces"):
+            rows.extend(pc.wrap_rows(f"CHECK: {pc.plural(p['guard_pieces'], 'new harvested piece')} "
+                                     f"({ac(p['guard_acres'])} {unit.text}) lie outside the previous harvested "
+                                     f"area. This should not happen: send a screenshot."))
+        if moved > 0:
+            rows.extend(pc.wrap_rows(f"{ac(moved)} {unit.text} that were harvested in the previous report came out "
+                                     f"as remaining cane in this run (sliver rule or the checked layer); they are "
+                                     f"harvested (82) again. Harvested area never goes back to remaining cane."))
+        else:
+            rows.extend(pc.wrap_rows("No harvested area of the previous report came out as remaining cane in this "
+                                     "run; nothing was changed."))
+        if p["prev_polys"] and p["prev_outside"] == p["prev_polys"]:
+            rows.extend(pc.wrap_rows("WARNING: no harvested polygon of the previous report lies on this L1. Is it the "
+                                     "previous report of the same area?"))
+        if p.get("rows82") == 0:
+            rows.extend(pc.wrap_rows("WARNING: the previous report has no harvested (82) polygons."))
+        if p.get("others"):
+            kinds = ", ".join(f"{k}: {v:,}" for k, v in sorted(p["others"].items(), key=lambda kv: str(kv[0])))
+            rows.extend(pc.wrap_rows(f"Other classes of the previous report are not used (class: polygons - "
+                                     f"{kinds}); only 82 counts as harvested."))
+        small.append(("Previous report (its harvested area stays harvested)", rows))
     crs_txt = pc.crs_label(area_crs) if area_crs is not None else "?"
     settings = [("  Sliver rule : " + (f"on, pieces of {size} or smaller" if ans["rule"] else "off"),),
+                ("  Previous    : " + (p["file"] if p else "none (first report)"),),
                 (f"  Projection  : {crs_txt}",),
                 (f"  Unit        : {unit.text} (field {unit.field})",),
                 ("  Classes     : " + {"both": "both (81 and 82)", "81": "81 only", "82": "82 only"}[ans["classes"]],)]
@@ -1541,7 +1940,8 @@ def print_summary(st, wst, ans, out=None, work=None, clean=False, times=None, no
             size_b = _folder_size(work)
             big = " It is large; delete it when you no longer need quick reruns." if size_b > 500 * 1024 ** 2 else ""
             files.extend(pc.cache_rows("Cache ", work, pc.human_size(size_b), "A rerun that only changes the sliver "
-                                       "rule, the projection, the unit, the classes or the output name reuses it. "
+                                       "rule, the projection, the previous report, the unit, the classes or the "
+                                       "output name reuses it. "
                                        "Safe to delete." + big))
     sections = [("", table), ("Area check (remaining + harvested must equal L1)", check)] + small
     if wst and wst.get("geom"):
@@ -1550,7 +1950,7 @@ def print_summary(st, wst, ans, out=None, work=None, clean=False, times=None, no
     sections += [("Settings used", settings), ("Files", files)]
     if total_s is not None:
         names = (("plan", "plan"), ("read", "read"), ("overlay", "overlay"), ("rule", "rule and areas"),
-                 ("dissolve", "dissolve"), ("write", "write"))
+                 ("dissolve", "dissolve"), ("prev", "previous report"), ("write", "write"))
         sections.append(("", [(pc.time_line(times, total_s, names),)]))
     pc.print_result_block("RESULT", sections)
     if summary_line:
@@ -1642,6 +2042,13 @@ def interactive(defaults):
         sliver = pc.ask_size("   Largest piece size", unit, sliver,
                              lambda t: f"   That is large: pieces up to {t} will become remaining cane. Use it?",
                              " (pieces <= this size change)")
+    prev_def, why = defaults.get("prev"), None
+    last_out = pc._existing(defaults.get("last_out"))
+    if not defaults.get("prev_set") and last_out and Path(last_out).resolve() != Path(out).resolve():
+        prev_def, why = last_out, "the result of your last run"     # a new report: the one before is the last output
+    elif prev_def and prev_def != "none":
+        why = "the previous report of your last run"
+    prev, prev_layer = ask_previous(prev_def, out, why)
     classes = "both"                      # question mode always writes both classes (--classes in flag mode)
     print("\nYour answers:")
     fl, ll = (f" (layer {x})" if pc.layer_kw(p) else "" for x, p in ((final_layer, final), (l1_layer, l1)))
@@ -1649,6 +2056,7 @@ def interactive(defaults):
     print(f"  projection  : {utm.name} (EPSG:{utm.to_epsg()})")
     print(f"  unit        : {unit.text} (field {unit.field})")
     print(f"  sliver rule : {'pieces <= ' + pc.size_in_unit(sliver, unit) + ' touching remaining -> 81' if rule else 'off'}")
+    print(f"  previous    : {prev_text(prev, prev_layer)}")
     choice = pc.ask_start()
     if choice == "cancel":
         print("Cancelled.")
@@ -1656,9 +2064,40 @@ def interactive(defaults):
     if choice == "edit":
         epsg = utm.to_epsg()
         raise pc.EditAnswers(dict(final=str(final), l1=str(l1), out=str(out), rule=rule, sliver_acres=sliver,
-                                  unit=unit.key, utm=f"EPSG:{epsg}" if epsg else None))
+                                  unit=unit.key, utm=f"EPSG:{epsg}" if epsg else None,
+                                  prev=str(prev) if prev else "none", prev_set=True))
     return dict(final=final, l1_path=l1, out=out, sliver_acres=sliver, rule=rule, utm=utm, classes=classes,
-                allow_non_utm=allow, assume_crs=assume, unit=unit, final_layer=final_layer, l1_layer=l1_layer)
+                allow_non_utm=allow, assume_crs=assume, unit=unit, final_layer=final_layer, l1_layer=l1_layer,
+                prev=prev, prev_layer=prev_layer)
+
+
+def prev_text(prev, layer=None):
+    if not prev:
+        return "none (first report)"
+    lay = f" (layer {layer})" if layer and pc.layer_kw(prev) else ""
+    return f"{prev}{lay} (its harvested area stays harvested)"
+
+
+def ask_previous(default, out=None, why=None):
+    """Question 7: the result of the previous report (None = the first report). Returns (path, layer)."""
+    print("7) Previous report: its harvested (82) area stays harvested in this report.")
+    print("   Give the result file of the previous report, or type none for the first report.")
+    if default and default != "none" and why:
+        print(f"   Enter = {default} ({why}). Type none for the first report.")
+    exts = pc.VECTOR_EXTS
+    file_ok = pc._file_check(exts, "previous report")
+
+    def check(a):
+        if a.strip().lower() in ("none", "no", "n", "-", "0", "first"):
+            return "none", None
+        p, hint = file_ok(a)
+        if hint is None and out is not None and Path(p).resolve() == Path(out).resolve():
+            return None, "That is the output of this run. Give the result file of the PREVIOUS report."
+        return p, hint
+    ans = pc.ask_text("   Previous report result (.shp / .gpkg / .geojson, or none)", default or "none", check)
+    if ans == "none":
+        return None, None
+    return Path(ans), pc.ask_layer(ans, "previous report")
 
 
 def chunks_progress(work):
@@ -1688,6 +2127,7 @@ def describe_last(last):
     print(f"  projection  : {pc.crs_label(last.get('utm'))}")
     print(f"  unit        : {unit.text}")
     print(f"  sliver rule : {rule}")
+    print(f"  previous    : {prev_text(last.get('prev'), last.get('prev_layer'))}")
     if ans.get("classes", "both") != "both":          # only a flag-mode run can write one class
         print(f"  classes     : {ans['classes']} only")
     extra = f" ({d} of {n} overlay chunks saved)" if n and state != "finished" else ""
@@ -1695,15 +2135,15 @@ def describe_last(last):
 
 
 def _validate_cli(a, ap):
-    for name in ("final", "l1"):
+    roles = [("final", "FINAL"), ("l1", "L1")] + ([("previous", "previous report")] if a.previous else [])
+    for name, what in roles:
         p = Path(pc.clean_path(getattr(a, name)))
         if not p.is_file():
             ap.error(f"--{name}: file not found: {p}")
         if p.suffix.lower() not in pc.VECTOR_EXTS:
             ap.error(f"--{name}: {p.name} is not a vector file. {pc.FORMAT_HINT}")
         try:
-            pc.choose_layer(p, getattr(a, name + "_layer"), name.upper() if name == "l1" else "FINAL",
-                            f"--{name}-layer")
+            pc.choose_layer(p, getattr(a, name + "_layer"), what, f"--{name}-layer")
         except UserError as e:
             ap.error(f"--{name}: {e}")
     out = Path(pc.clean_path(a.out))
@@ -1742,6 +2182,10 @@ def main(argv=None):
     ap.add_argument("--l1", help="L1 layer: area that had cane before this report (.shp, .gpkg, .geojson or .json)")
     ap.add_argument("--l1-layer", default=None, help="layer of the L1 file when it has several (a GeoPackage)")
     ap.add_argument("--out", help="output .shp, .gpkg, .geojson or .json")
+    ap.add_argument("--previous", default=None,
+                    help="result of the previous report (made by this tool, field predicted): its harvested (82) "
+                         "area stays harvested; leave out for the first report")
+    ap.add_argument("--previous-layer", default=None, help="layer of the --previous file when it has several")
     ap.add_argument("--sliver-acres", type=float, default=None,
                     help="harvested pieces touching remaining cane with area <= this many acres become 81, whatever "
                          "--unit is (default 0.2)")
@@ -1780,12 +2224,16 @@ def main(argv=None):
         try:
             last = load_last_run()
             ans = None
-            defaults = dict(final=a.final, l1=a.l1, out=a.out)
-            if last and not pc.last_inputs_exist(last, ("final", "l1")):
+            defaults = dict(final=a.final, l1=a.l1, out=a.out, prev=a.previous)
+            if last and last.get("prev") and not Path(last["prev"]).is_file():
+                print(f"The previous report of the last run is not found any more: {last['prev']}. "
+                      f"Answer the questions again.\n")
+            if last and not pc.last_inputs_exist(last, ("final", "l1") + (("prev",) if last.get("prev") else ())):
                 la = last.get("answers", {})
                 defaults = dict(final=a.final or pc._existing(last.get("final")), l1=a.l1 or pc._existing(last.get("l1")),
                                 out=last["out"], rule=la.get("rule", True), sliver_acres=la.get("sliver_acres", 0.2),
-                                utm=last.get("utm"), unit=pc.unit_of_record(la).key)
+                                utm=last.get("utm"), unit=pc.unit_of_record(la).key,
+                                prev=a.previous or pc._existing(last.get("prev")), last_out=last.get("out"))
                 last = None    # its input files are gone: straight to the questions
             if last:
                 describe_last(last)
@@ -1796,12 +2244,13 @@ def main(argv=None):
                                utm=pyproj.CRS(last["utm"]), classes=la.get("classes", "both"),
                                allow_non_utm=last.get("allow_non_utm", False), assume_crs=la.get("assume_crs", False),
                                unit=pc.unit_of_record(la), final_layer=last.get("final_layer"),
-                               l1_layer=last.get("l1_layer"))
+                               l1_layer=last.get("l1_layer"), prev=last.get("prev"), prev_layer=last.get("prev_layer"))
                 else:
                     epsg = pyproj.CRS(last["utm"]).to_epsg()
                     defaults = dict(final=last["final"], l1=last["l1"], out=last["out"], rule=la.get("rule", True),
                                     sliver_acres=la.get("sliver_acres", 0.2), unit=pc.unit_of_record(la).key,
-                                    utm=f"EPSG:{epsg}" if epsg else None)
+                                    utm=f"EPSG:{epsg}" if epsg else None, prev=pc._existing(last.get("prev")),
+                                    last_out=last.get("out"))
                     print()
             if ans is None:
                 ans = pc.ask_all(interactive, defaults)
@@ -1838,6 +2287,7 @@ def main(argv=None):
         res = run(Path(pc.clean_path(a.final)), Path(pc.clean_path(a.l1)), Path(pc.clean_path(a.out)), sliver,
                   not a.no_sliver_rule, utm, a.classes, allow_non_utm=a.allow_non_utm, assume_crs=a.assume_crs,
                   summary_line=a.summary_line, unit=unit, final_layer=a.final_layer, l1_layer=a.l1_layer,
+                  prev=Path(pc.clean_path(a.previous)) if a.previous else None, prev_layer=a.previous_layer,
                   **common)
         if res and not res.get("geometry_ok", True):
             sys.exit(3)                     # the file is written, but the geometry check found a problem

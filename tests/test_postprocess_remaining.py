@@ -303,7 +303,7 @@ def test_question_mode():
     f = write(d / "f.gpkg", [B(0, 0, 200, 196)])
     l1 = write(d / "l1.gpkg", [B(0, 0, 200, 200)])
     answers = ["& '" + str(f).replace("/", "\\") + "'", '"' + str(l1) + '"', str(d / "new"), "", "bad:name", "q", "4", "2",
-               "", "", "", "0.1", "c"]
+               "", "", "", "0.1", "", "c"]
     old = sys.stdin
     sys.stdin = io.StringIO("".join(a + "\n" for a in answers))
     try:
@@ -311,6 +311,7 @@ def test_question_mode():
     finally:
         sys.stdin = old
     assert res is None and "Cancelled." in txt and "1) UTM 31N" in txt and "pieces <= 0.1 acres" in txt
+    assert "7) Previous report" in txt and "previous    : none (first report)" in txt
     assert "Create it?" in txt and (d / "new").is_dir() and "Windows rule" in txt
     assert "Type 1 (shapefile), 2 (GeoPackage) or 3 (GeoJSON)." in txt
     assert "[f_harvest_final]" in txt and str(d / "new" / "q.gpkg") in txt and "2 GB" in txt

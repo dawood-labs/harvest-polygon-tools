@@ -309,7 +309,7 @@ def test_post_wording():
     d = Path(tempfile.mkdtemp())
     f, l1 = post_case(d)
     ppr.save_last_run(dict(last, final=str(d / "gone.gpkg"), l1=str(l1), out=str(d / "p.gpkg")))
-    _, txt = piped(ppr.main, [str(f), "", "", "", "", "", "", "", "", "c"], ["--ask"])
+    _, txt = piped(ppr.main, [str(f), "", "", "", "", "", "", "", "", "", "c"], ["--ask"])
     assert "A previous run was found" not in txt and "Cancelled." in txt and "[final_harvest_final]" in txt
 
 
@@ -519,7 +519,7 @@ def test_output_defaults_follow_the_input():
     f1, lp = post_case(d / "old")
     f2, _ = post_case(d / "new")
     prev = {"final": str(f1), "l1": str(lp), "out": str(d / "old" / "test_output_harvest_final_2.shp"), "utm": "EPSG:32631"}
-    ans = [str(f2), str(lp), "", "", "", "", "", "", "", "", "c"]
+    ans = [str(f2), str(lp), "", "", "", "", "", "", "", "", "", "c"]
     _, txt = piped(ppr.interactive, ans, prev)
     assert f"3) Output folder [{d / 'new'}]" in txt and "Output name [final_harvest_final]" in txt and "(.geojson)  [1]:" in txt
     _, txt = piped(ppr.interactive, [str(f1)] + ans[1:], prev)
@@ -544,9 +544,9 @@ def test_edit_at_start_in_both_tools():
     # Tool 2: the same; then cancel in the second round
     d = Path(tempfile.mkdtemp())
     f, lp = post_case(d)
-    first = [str(f), str(lp), str(d), "post_out", "2", "", "rai", "y", "0.3", "n"]
-    done, txt = piped(pc.ask_all, first + [""] * 9 + ["c"], ppr.interactive, {})
+    first = [str(f), str(lp), str(d), "post_out", "2", "", "rai", "y", "0.3", str(f), "n"]
+    done, txt = piped(pc.ask_all, first + [""] * 10 + ["c"], ppr.interactive, {})
     second = txt.split("Edit: every question")[1]
-    for shown in (f"[{f}]", f"[{lp}]", "[post_out]", "name [3]", "pieces <= 0.3 rai"):
+    for shown in (f"[{f}]", f"[{lp}]", "[post_out]", "name [3]", "pieces <= 0.3 rai", f"or none) [{f}]"):
         assert shown in second, (shown, second)
     assert done is None and "Cancelled." in second
