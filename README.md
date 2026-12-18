@@ -292,6 +292,7 @@ Questions (Enter keeps the value in [brackets]):
    Unit for areas:
 7) Output folder [...]:
    Output name (saved as .xlsx) [report_stats]:
+8) Language of the workbook: 1) English   2) Thai
 Start? [Y = start, e = edit the answers, c = cancel]:
 ```
 
@@ -357,7 +358,7 @@ python harvest_stats_excel.py --boundary D:\data\levels --report report_2026-01-
 
 Other flags: `--date`, `--class-field`, `--class-names 282=Cloud`, `--unit`, `--utm`, `--no-pivot`, `--boundary-layer`
 (one boundary file only), `--report-layer`, `--fields`, `--fields-layer`, `--field-id`, `--field-columns` (see
-"Field-wise sheet").
+"Field-wise sheet"), `--language en|th`, `--decimals N` (see "Language, formulas and decimals").
 
 Memory: before reading the report the tool looks at the free memory of the machine (minus the same buffer as the
 other tools: 20 % of it, between 0.5 and 1 GB). A report that fits is read at once; a larger one is read in parts and
@@ -464,6 +465,43 @@ and the count per status. Without a field survey nothing changes.
 
 The last row is `Totals` (the percentages are computed from the totals).
 
+### Language, formulas and decimals
+
+- **Language.** `--language th` (question 8) writes the whole workbook in Thai: sheet names, headers, notes,
+  dashboard texts, chart titles, status words and the `Totals` / outside rows. Names from your data (units, field
+  ids, survey columns, level titles) are never translated. Class names you typed are translated when the tool knows
+  them (Cloud = เมฆ, No Data = ไม่มีข้อมูล, Shadow, Smoke, Haze, Burnt, Water, Bare Soil, Other); any other name or
+  a bare code such as 331 stays as it is. The Thai texts say "crop" in general words (พืช / พื้นที่เพาะปลูก), as
+  the English ones do. Console messages stay English.
+  Default English. A later report keeps the language of the previous workbook; choosing another one rewrites the
+  whole workbook in it (a NOTE says so). All texts are in one table at the top of the script (`TEXTS`): a wording
+  fix is one line. Thai cells use the font Tahoma (on every Windows / Office).
+- **Live formulas.** Cells that come from other cells are Excel formulas, so an edit in a period column updates
+  the rest:
+  - `Stats` and `Field data`, every row: Total Harvested = SUM of the period columns of the row; Total Remaining =
+    MAX(0, Total Crop - Total Harvested); the two % = harvested (remaining) / total crop, empty without crop. Only the row's
+    own cells, so sorting and filtering keep them right.
+  - `Totals` rows: `SUBTOTAL(9, column)`: with a filter on, they add up the rows shown.
+  - `Dashboard`: the tiles crop / harvested / remaining = SUM of the `Stats` columns, their % and the harvest pace;
+    the progress table reads `Chart data`. `Chart data`: per unit, `SUMPRODUCT(EXACT(name) ...)` over `Stats` (the
+    sum of that unit's rows, wherever they are after a sort); per date, the sum of the period column and the
+    running total. `EXACT` compares the names as text, so it is used only when every unit name is text or a whole
+    number below 10^15 and no two units show the same text (for example `Zone A` and `Zone A `, or a unit named
+    like the outside row); otherwise these cells are plain values.
+  - Values (not formulas): the areas measured from the layers (total crop, harvested in each period, other
+    classes, survey area), the harvest status and its dates (they need the earlier reports), the estimated finish
+    date, the key findings (sentences), the `Pivot` cells (Excel rebuilds them from `Stats`) and the hidden data
+    sheet. Every formula is saved together with its result, so the file shows numbers at once in Excel,
+    LibreOffice, Google Sheets and viewers; Excel recalculates on opening.
+- **Decimals.** Every area is SHOWN with 2 decimals in acres, hectares, rai and m2 (`AREA_DECIMALS = 2` at the
+  top of the script). Square kilometres keep their own 6 decimals (with 2, most fields would show 0.00).
+  `--decimals N` sets one number for any unit. The cells hold the exact values, so sums stay exact. The choice is
+  stored in the workbook and kept by the later reports. The console result keeps the unit's own decimals (acres 3).
+  A small negative period that rounds to zero at the shown decimals is written as 0 (never `-0.00`); red cells and
+  the warning list use the same rounding, and so does the "harvest complete" tile.
+- **Percentages.** Every % cell holds a fraction with a % format (0.25 shows `25.0%`). The pivot table holds no %
+  columns: a pivot adds them up, and a sum of percentages is no percentage. Read the % on `Stats` or `Field data`.
+
 ### Rules
 
 - A report after the first one is either **cumulative** or **incremental**; both are accepted:
@@ -495,14 +533,15 @@ The last row is `Totals` (the percentages are computed from the totals).
 | Dashboard | title band; five tiles (crop, harvested, remaining, harvest pace per day, estimated finish date); key findings in plain sentences; up to four charts, each answering one question (Excel charts, editable); a progress table of the first level |
 | Stats | the table at the finest level, frozen header, filter, Totals row |
 | Field data | only with a field survey: one row per field id (see above) |
-| Pivot | a real pivot table on the Stats table: one row per unit of the first level with its lower levels under it; columns = total crop and harvested in each period; the four total columns are in the field list, not ticked. The same numbers stay as plain cells with `--no-pivot` |
+| Pivot | a real pivot table on the Stats table: one row per unit of the first level with its lower levels under it; columns = total crop, harvested in each period, total harvested and total remaining (the % columns are not pivot fields). The same numbers stay as plain cells with `--no-pivot` |
 | Chart data (hidden) | the numbers the charts read; right-click a sheet tab > Unhide to see it |
 | (very hidden) | a machine-readable copy of all numbers; the next run reads only this. Edit the visible sheets freely |
 
 ### Limits
 
 - If Excel ever refuses the pivot table, run again with `--no-pivot`: the sheet keeps the same numbers as plain cells.
-- Not tested in LibreOffice or with very large boundary layers (many thousands of units).
+- Not opened in LibreOffice or Google Sheets during the tests (the formulas are checked by a small evaluator in
+  `tests/formula_eval.py`, and their saved results by openpyxl). Thai text is checked as text, not on screen.
 
 ## Running the tests
 

@@ -38,7 +38,10 @@ Steps
      level fields; the date is new and later; cumulative or incremental is told from the area and, for an
      incremental report, the harvest of the earlier reports is carried over) and the workbook is written: Dashboard, Stats, Pivot (a real
      pivot table on Stats), the hidden sheet with the numbers of the charts, hidden data sheet.
-  5. Written under a temporary name and swapped in at the end.
+  5. Written under a temporary name and swapped in at the end. The workbook is in English or Thai (--language; all
+     texts in TEXTS), areas are shown with AREA_DECIMALS (2) decimals, and the cells derived from other cells
+     (total harvested / remaining, %, Totals, dashboard and chart numbers) are live Excel formulas saved with their
+     results.
 
 Run without arguments (or with --ask) for questions; every answer is also a flag:
     python harvest_stats_excel.py --boundary units.shp --levels FIELD1,FIELD2 --report report.shp
@@ -47,9 +50,11 @@ Run without arguments (or with --ask) for questions; every answer is also a flag
         [--class-field predicted] [--unit acres|hectares|rai|m2|km2] [--utm 47N | EPSG:32647]
         [--allow-non-utm] [--out stats.xlsx] [--no-pivot] [--boundary-layer NAME] [--report-layer NAME]
         [--fields survey.shp] [--fields-layer NAME] [--field-id COLUMN | GROUP,ID] [--field-columns a,b,c]
+        [--language en|th] [--decimals 2]
     python harvest_stats_excel.py --boundary survey.shp --fields survey.shp --report report.shp
 """
 import argparse
+import contextlib
 import copy
 import datetime as dt
 import hashlib
@@ -61,6 +66,7 @@ import re
 import sys
 import threading
 import time
+import unicodedata
 import warnings
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
@@ -118,7 +124,295 @@ C_OTHER = "8C8C8C"
 C_INK, C_INK2, C_LINE = "1F2328", "5A6270", "D0D5DC"
 C_HEAD, C_BAND, C_TOTAL, C_TILE = "2F3B2A", "F4F6F2", "E3E8DC", "F7F8F5"
 C_NEG_FILL, C_NEG_INK = "FBE3E1", "9B1C1C"
-FONT = "Arial"
+
+# ---------------------------------------------------------------- language and decimals of the workbook
+# Every visible text of the workbook comes from TEXTS below (English, Thai): a wording fix is one line. Names from
+# the user's data (level values, field ids, attributes, level titles, file names) are never translated. The hidden
+# data sheet and everything the tool reads back are the same in both languages. Console messages stay English.
+LANGUAGES = {"en": "English", "th": "Thai"}
+LANGUAGE_WORDS = {"en": "en", "english": "en", "eng": "en", "1": "en",
+                  "th": "th", "thai": "th", "ไทย": "th", "ภาษาไทย": "th", "2": "th"}
+LANG_FONTS = {"en": "Arial", "th": "Tahoma"}     # Tahoma: Thai letters on every Windows / Office installation
+AREA_DECIMALS = 2          # decimals SHOWN for every area in the workbook (all units); the values stay exact
+MAX_DECIMALS = 6
+_VIEW = {"lang": "en", "dec": AREA_DECIMALS}     # language and decimals of the workbook being written
+
+TEXTS = {
+    # sheet names (at most 31 characters, none of  [ ] : * ? / \ )
+    "sheet_dashboard": ("Dashboard", "ภาพรวม"),
+    "sheet_stats": ("Stats", "สถิติ"),
+    "sheet_fields": ("Field data", "ข้อมูลแปลง"),
+    "sheet_pivot": ("Pivot", "ตารางสรุป Pivot"),
+    "sheet_chart": ("Chart data", "ข้อมูลกราฟ"),
+    # units (the sentence text of the unit)
+    "unit_acres": ("acres", "เอเคอร์"),
+    "unit_hectares": ("hectares", "เฮกตาร์"),
+    "unit_rai": ("rai", "ไร่"),
+    "unit_m2": ("square metres", "ตารางเมตร"),
+    "unit_km2": ("square kilometres", "ตารางกิโลเมตร"),
+    # rows and cells
+    "outside": ("(outside the boundary)", "(นอกขอบเขต)"),
+    "no_value": ("(no value)", "(ไม่มีค่า)"),
+    "outside_fields": ("(outside the field survey)", "(นอกแปลงสำรวจ)"),
+    "blank": ("(blank)", "(ว่าง)"),
+    "totals": ("Totals", "รวม"),
+    "others": ("Others ({n})", "อื่น ๆ ({n})"),
+    "others_prefix": ("Others (", "อื่น ๆ ("),
+    # names of classes other than 81 / 82, as typed by the user (e.g. --class-names 282=Cloud): a name found here
+    # (any case) is written in the workbook's language; any other name or a bare code stays as it is
+    "cls_cloud": ("Cloud", "เมฆ"),
+    "cls_clouds": ("Clouds", "เมฆ"),
+    "cls_no_data": ("No Data", "ไม่มีข้อมูล"),
+    "cls_nodata": ("NoData", "ไม่มีข้อมูล"),
+    "cls_shadow": ("Shadow", "เงา"),
+    "cls_cloud_shadow": ("Cloud Shadow", "เงาเมฆ"),
+    "cls_smoke": ("Smoke", "ควัน"),
+    "cls_haze": ("Haze", "หมอกควัน"),
+    "cls_burnt": ("Burnt", "พื้นที่ถูกเผา"),
+    "cls_burned": ("Burned", "พื้นที่ถูกเผา"),
+    "cls_water": ("Water", "น้ำ"),
+    "cls_bare": ("Bare Soil", "ดินเปล่า"),
+    "cls_other": ("Other", "อื่น ๆ"),
+    # column headers of 'Stats' and 'Field data'
+    "h_total": ("Total Crop Area", "พื้นที่เพาะปลูกทั้งหมด"),
+    "h_period": ("Crop Harvested on {d}", "พื้นที่เก็บเกี่ยวเมื่อ {d}"),
+    "on_date": ("{name} on {d}", "{name} เมื่อ {d}"),
+    "h_harvested": ("Total Harvested Crop ({d})", "พื้นที่เก็บเกี่ยวแล้วทั้งหมด ({d})"),
+    "h_remaining": ("Total Remaining Crop ({d})", "พื้นที่คงเหลือทั้งหมด ({d})"),
+    "h_harvested_pct": ("Total Harvested Crop % ({d})", "พื้นที่เก็บเกี่ยวแล้วทั้งหมด % ({d})"),
+    "h_remaining_pct": ("Total Remaining Crop % ({d})", "พื้นที่คงเหลือทั้งหมด % ({d})"),
+    "h_survey": ("Survey Area", "พื้นที่ตามการสำรวจ"),
+    "h_crop_in_field": ("Crop Area in Field", "พื้นที่เพาะปลูกในแปลง"),
+    "h_status": ("Harvest Status", "สถานะการเก็บเกี่ยว"),
+    "h_start": ("Harvest Start Date", "วันที่เริ่มเก็บเกี่ยว"),
+    "h_done": ("Harvest Completion Date", "วันที่เก็บเกี่ยวเสร็จ"),
+    # harvest status of a field
+    "st_none": ("No Sugarcane Detected", "ไม่พบอ้อย"),
+    "st_not": ("Not Harvested", "ยังไม่เก็บเกี่ยว"),
+    "st_being": ("Being Harvested", "กำลังเก็บเกี่ยว"),
+    "st_done": ("Harvested", "เก็บเกี่ยวแล้ว"),
+    "st_gone": ("Not in the field survey", "ไม่อยู่ในแปลงสำรวจ"),
+    # 'Stats'
+    "stats_line": ("All areas in {u}. Report date {d}.", "พื้นที่ทั้งหมดมีหน่วยเป็น{u} วันที่รายงาน {d}"),
+    # 'Field data'
+    "f_line1": ("All areas in {u}. Report date {d}. One row per field id of the field survey layer {name} (column "
+                "{col}), also the fields without crop.",
+                "พื้นที่ทั้งหมดมีหน่วยเป็น{u} วันที่รายงาน {d} หนึ่งแถวต่อรหัสแปลงหนึ่งรหัสของชั้นข้อมูลแปลงสำรวจ {name} "
+                "(คอลัมน์ {col}) รวมแปลงที่ไม่มีพืชด้วย"),
+    "f_line1_two": ("All areas in {u}. Report date {d}. One row per field of the field survey layer {name}; a field "
+                    "is identified by the two columns {cols} together (the id starts again in each {group}). Also "
+                    "the fields without crop.",
+                    "พื้นที่ทั้งหมดมีหน่วยเป็น{u} วันที่รายงาน {d} หนึ่งแถวต่อแปลงหนึ่งแปลงของชั้นข้อมูลแปลงสำรวจ {name} "
+                    "แปลงระบุด้วยสองคอลัมน์ {cols} ร่วมกัน (รหัสเริ่มใหม่ในแต่ละ {group}) รวมแปลงที่ไม่มีพืชด้วย"),
+    "and": (" and ", " และ "),
+    "f_line2": ("Harvest status: P = total harvested % rounded to a whole percent (other classes, e.g. cloud, count "
+                "as not harvested). No crop in the field = '{none}'; P = 0: '{not_}'; P = 1 to 99: '{being}'; "
+                "P = 100: '{done}'.",
+                "สถานะการเก็บเกี่ยว: P = % ที่เก็บเกี่ยวแล้วทั้งหมด ปัดเป็นจำนวนเต็ม (คลาสอื่น เช่น เมฆ นับเป็นยังไม่เก็บเกี่ยว) "
+                "ไม่มีพืชในแปลง = '{none}'; P = 0: '{not_}'; P = 1 ถึง 99: '{being}'; P = 100: '{done}'"),
+    "f_line3": ("Harvest start date = the first report from which P stays at 1 or more; harvest completion date = "
+                "the first report from which P stays at 100. Empty until then.",
+                "วันที่เริ่มเก็บเกี่ยว = รายงานแรกที่ P มีค่าตั้งแต่ 1 ขึ้นไปตลอดมา; วันที่เก็บเกี่ยวเสร็จ = รายงานแรกที่ P เท่ากับ 100 "
+                "ตลอดมา เว้นว่างไว้จนกว่าจะถึงเวลานั้น"),
+    "f_line4": ("Crop the map finds outside every field of the survey is the row '{row}'.",
+                "พืชที่แผนที่พบนอกแปลงสำรวจทุกแปลงอยู่ในแถว '{row}'"),
+    "f_late": ("The previous workbook had no field data, so this sheet starts with the report of {d}: the per-field "
+               "values of the {n} before it are not known. The harvest start and completion dates are found from "
+               "{d} on, and the first 'Crop Harvested' column holds all the harvest up to {d}.",
+               "สมุดงานก่อนหน้าไม่มีข้อมูลรายแปลง ชีตนี้จึงเริ่มจากรายงานวันที่ {d}: ไม่ทราบค่ารายแปลงของรายงาน "
+               "{k} ครั้งก่อนหน้า วันที่เริ่มเก็บเกี่ยวและวันที่เก็บเกี่ยวเสร็จนับตั้งแต่ {d} และคอลัมน์ 'พื้นที่เก็บเกี่ยวเมื่อ' "
+               "คอลัมน์แรกรวมการเก็บเกี่ยวทั้งหมดจนถึง {d}"),
+    # 'Pivot'
+    "p_title": ("Harvest by {levels}", "การเก็บเกี่ยวแยกตาม {levels}"),
+    "p_line1": ("Each row is one {t1}", "แต่ละแถวคือ {t1} หนึ่งหน่วย"),
+    "p_line1b": ("; the rows under it are its {t2}", " แถวที่อยู่ข้างใต้คือ {t2} ภายในหน่วยนั้น"),
+    "p_line1c": (". All areas in {u}. The last row is the whole area.",
+                 " พื้นที่ทั้งหมดมีหน่วยเป็น{u} แถวสุดท้ายคือพื้นที่ทั้งหมด"),
+    "p_line2": ("Columns: total crop area, the area harvested in each period (from the report before to that date), "
+                "then the total harvested and the total remaining crop on {d}.",
+                "คอลัมน์: พื้นที่เพาะปลูกทั้งหมด พื้นที่ที่เก็บเกี่ยวในแต่ละงวด (จากรายงานก่อนหน้าถึงวันนั้น) "
+                "แล้วจึงเป็นพื้นที่เก็บเกี่ยวแล้วทั้งหมดและพื้นที่คงเหลือทั้งหมด ณ วันที่ {d}"),
+    "p_line3": ("This is a pivot table on the sheet '{st}'. The % columns are on '{st}' (a sum of percentages has no "
+                "meaning, so they are not fields of the pivot).",
+                "นี่คือตาราง Pivot จากชีต '{st}' คอลัมน์ % อยู่ในชีต '{st}' (ผลรวมของเปอร์เซ็นต์ไม่มีความหมาย "
+                "จึงไม่ได้ใส่ไว้ใน Pivot)"),
+    "p_line4": ("Click a - or + beside a name to close or open it.",
+                "คลิก - หรือ + ข้างชื่อเพื่อย่อหรือขยาย"),
+    "p_sum": ("Sum of {h}", "ผลรวมของ {h}"),
+    "p_grand": ("Grand Total", "ผลรวมทั้งหมด"),
+    "p_values": ("Values", "ค่า"),
+    # 'Dashboard'
+    "d_title": ("Harvest monitoring dashboard", "แดชบอร์ดติดตามการเก็บเกี่ยว"),
+    "d_span_n": ("Report {n} of the season ({d0} to {d1})", "รายงานครั้งที่ {n} ของฤดูกาล ({d0} ถึง {d1})"),
+    "d_span_1": ("First report of the season", "รายงานครั้งแรกของฤดูกาล"),
+    "d_band": ("Report date {d}   |   Areas in {u}   |   {span}", "วันที่รายงาน {d}   |   พื้นที่เป็น{u}   |   {span}"),
+    "t_total": ("TOTAL CROP AREA", "พื้นที่เพาะปลูกทั้งหมด"),
+    "t_harvested": ("HARVESTED SO FAR", "เก็บเกี่ยวแล้วถึงปัจจุบัน"),
+    "t_remaining": ("REMAINING", "คงเหลือ"),
+    "t_pace_latest": ("HARVEST PACE, LATEST PERIOD", "อัตราการเก็บเกี่ยว งวดล่าสุด"),
+    "t_pace": ("HARVEST PACE", "อัตราการเก็บเกี่ยว"),
+    "t_finish": ("ESTIMATED FINISH", "คาดว่าจะเก็บเกี่ยวเสร็จ"),
+    "t_complete": ("Complete", "เก็บเกี่ยวเสร็จแล้ว"),
+    "t_nothing_left": ("nothing left to harvest", "ไม่มีพืชเหลือให้เก็บเกี่ยว"),
+    "t_second": ("known from the second report", "ทราบได้ตั้งแต่รายงานครั้งที่สอง"),
+    "t_no_harvest": ("no harvest in the latest period", "ไม่มีการเก็บเกี่ยวในงวดล่าสุด"),
+    "t_per_day": ("{u} per day over {days}", "{u}ต่อวัน ในช่วง {days}"),
+    "t_about": ("about {days} at the latest pace", "ประมาณ {days} ตามอัตราล่าสุด"),
+    "t_of_crop": (" of the crop", " ของพื้นที่เพาะปลูก"),          # after '12.3 %' (in a number format)
+    "days": ("{n} days", "{n} วัน"),
+    "day": ("{n} day", "{n} วัน"),
+    "periods": ("{n} periods", "{n} งวด"),
+    "period": ("{n} period", "{n} งวด"),
+    "key_findings": ("Key findings", "ข้อสังเกตสำคัญ"),
+    "c_progress": ("How far is the harvest? Share of the crop harvested so far",
+                   "เก็บเกี่ยวไปแล้วเท่าไร? สัดส่วนพืชที่เก็บเกี่ยวแล้วถึงปัจจุบัน"),
+    "c_report_date": ("Report date", "วันที่รายงาน"),
+    "c_pace": ("Is it speeding up? {U} harvested per day in each period",
+               "เก็บเกี่ยวเร็วขึ้นหรือไม่? {u}ที่เก็บเกี่ยวต่อวันในแต่ละงวด"),
+    "c_period_end": ("Period ending on", "งวดที่สิ้นสุดวันที่"),
+    "c_area": ("Where is the crop left? Harvested and remaining by {t1} ({u})",
+               "พืชเหลืออยู่ที่ไหน? เก็บเกี่ยวแล้วและคงเหลือ แยกตาม {t1} ({u})"),
+    "c_top": ("Which {t2} hold the most remaining crop? ({u})", "{t2} ใดมีพืชคงเหลือมากที่สุด? ({u})"),
+    "d_second": ("The progress line and the harvest pace appear from the second report on.",
+                 "กราฟความคืบหน้าและอัตราการเก็บเกี่ยวจะแสดงตั้งแต่รายงานครั้งที่สอง"),
+    "d_table": ("Progress by {t1} (most remaining crop first)", "ความคืบหน้าแยกตาม {t1} (เรียงจากพืชคงเหลือมากที่สุด)"),
+    "d_total_crop": ("Total crop ({u})", "พืชทั้งหมด ({u})"),
+    "d_remaining": ("Remaining ({u})", "คงเหลือ ({u})"),
+    "harvested_pct": ("Harvested %", "เก็บเกี่ยวแล้ว %"),
+    "share_remaining": ("Share of the remaining crop", "สัดส่วนของพืชคงเหลือ"),
+    "n_files": ("Report: {r}   |   Boundary: {b}", "รายงาน: {r}   |   ขอบเขต: {b}"),
+    "n_previous": ("   |   Previous workbook: {p}", "   |   สมุดงานก่อนหน้า: {p}"),
+    "n_projection": ("Projection for areas: {p}   |   Levels: {l}", "ระบบพิกัดสำหรับคำนวณพื้นที่: {p}   |   ระดับ: {l}"),
+    "n_rules": ("Remaining = every class that is not harvested. Pace = area harvested in a period / its days. The "
+                "finish date assumes the pace of the latest period.",
+                "คงเหลือ = ทุกคลาสที่ยังไม่เก็บเกี่ยว อัตราการเก็บเกี่ยว = พื้นที่ที่เก็บเกี่ยวในงวด / จำนวนวันของงวด "
+                "วันที่คาดว่าจะเก็บเกี่ยวเสร็จคิดจากอัตราของงวดล่าสุด"),
+    "n_sheets": ("The charts read their numbers from the hidden sheet '{cd}'; the full table is on '{st}'.",
+                 "กราฟอ่านตัวเลขจากชีตที่ซ่อนไว้ '{cd}' ตารางฉบับเต็มอยู่ในชีต '{st}'"),
+    # key findings on the Dashboard
+    "k_no_crop": ("The report holds no crop inside the boundary.", "รายงานไม่มีพืชภายในขอบเขต"),
+    "k_complete": ("Harvest is complete: all {T} {u} of the crop are harvested on {d}.",
+                   "เก็บเกี่ยวเสร็จแล้ว: พืชทั้งหมด {T} {u} เก็บเกี่ยวแล้ว ณ วันที่ {d}"),
+    "k_progress": ("{p} of the crop is harvested ({H} of {T} {u}); {R} {u} remain on {d}.",
+                   "เก็บเกี่ยวแล้ว {p} ของพืชทั้งหมด ({H} จาก {T} {u}) คงเหลือ {R} {u} ณ วันที่ {d}"),
+    "k_latest": ("Latest period ({d0} to {d1}, {days}): {v} {u} harvested, {pace} {u} per day",
+                 "งวดล่าสุด ({d0} ถึง {d1}, {days}): เก็บเกี่ยว {v} {u} เฉลี่ย {pace} {u}ต่อวัน"),
+    "k_same": (", about the same pace as the period before ({prev})", " ใกล้เคียงกับงวดก่อนหน้า ({prev})"),
+    "k_faster": (", {x} % faster than the period before ({prev})", " เร็วกว่างวดก่อนหน้า {x} % ({prev})"),
+    "k_slower": (", {x} % slower than the period before ({prev})", " ช้ากว่างวดก่อนหน้า {x} % ({prev})"),
+    "k_end": (".", ""),
+    "k_forecast": ("At the pace of the latest period the remaining crop would be harvested in about {days}, around "
+                   "{d} (an estimate, not a plan).",
+                   "ตามอัตราของงวดล่าสุด พืชคงเหลือจะเก็บเกี่ยวเสร็จในประมาณ {days} ราววันที่ {d} (เป็นการประมาณ ไม่ใช่แผน)"),
+    "k_stopped": ("No harvest was measured in the latest period, so no finish date can be estimated.",
+                  "ไม่พบการเก็บเกี่ยวในงวดล่าสุด จึงประมาณวันที่เก็บเกี่ยวเสร็จไม่ได้"),
+    "k_where": ("Where the work is left: {names} {hold} {s} % of the remaining crop ({v} {u}).",
+                "งานที่เหลือ: {names} มีพืชคงเหลือ {s} % ของพื้นที่คงเหลือทั้งหมด ({v} {u})"),
+    "k_best": ("Most advanced {t1}: {a} ({pa} harvested). Least advanced: {b} ({pb}).",
+               "{t1} ที่เก็บเกี่ยวก้าวหน้าที่สุด: {a} (เก็บเกี่ยวแล้ว {pa}) ช้าที่สุด: {b} ({pb})"),
+    "k_finest": ("Of the {n} {t} units with crop, {done} {v1} at least 95 % harvested and {low} {v2} below 50 %.",
+                 "จาก {t} ที่มีพืช {n} หน่วย มี {done} หน่วยที่เก็บเกี่ยวแล้วอย่างน้อย 95 % และ {low} หน่วยที่เก็บเกี่ยวต่ำกว่า 50 %"),
+    "k_other": ("The remaining crop includes {v} {u} of class {codes} (counted as not harvested).",
+                "พืชคงเหลือรวมพื้นที่ {v} {u} ของคลาส {codes} (นับเป็นยังไม่เก็บเกี่ยว)"),
+    "k_negative": ("Check: the harvested area went down in {n} (red cells on '{st}'); harvested crop cannot come back.",
+                   "ตรวจสอบ: พื้นที่ที่เก็บเกี่ยวแล้วลดลงใน {n} (เซลล์สีแดงในชีต '{st}') พืชที่เก็บเกี่ยวแล้วไม่สามารถกลับมาได้"),
+    # 'Chart data'
+    "cd_note": ("Numbers behind the Dashboard charts (areas in {u}). Written by the tool; edit the {st} sheet, not "
+                "this one.", "ตัวเลขของกราฟในแดชบอร์ด (พื้นที่เป็น{u}) เขียนโดยเครื่องมือ แก้ไขที่ชีต {st} ไม่ใช่ชีตนี้"),
+    "cd_by1": ("Harvested and remaining by {t1}", "เก็บเกี่ยวแล้วและคงเหลือ แยกตาม {t1}"),
+    "harvested": ("Harvested", "เก็บเกี่ยวแล้ว"),
+    "remaining": ("Remaining", "คงเหลือ"),
+    "total_crop": ("Total crop", "พืชทั้งหมด"),
+    "cd_dates": ("Per report date", "ตามวันที่รายงาน"),
+    "cd_so_far_pct": ("Harvested so far %", "เก็บเกี่ยวแล้วสะสม %"),
+    "cd_in_period": ("Harvested in the period", "เก็บเกี่ยวในงวด"),
+    "cd_so_far": ("Harvested so far", "เก็บเกี่ยวแล้วสะสม"),
+    "cd_days": ("Days in the period", "จำนวนวันในงวด"),
+    "cd_per_day": ("Harvested per day", "เก็บเกี่ยวต่อวัน"),
+    "cd_total_at": ("Total crop on the date", "พืชทั้งหมด ณ วันที่รายงาน"),
+    "cd_top": ("Top {n} {t2} by remaining crop", "{t2} {n} อันดับแรกที่มีพืชคงเหลือมากที่สุด"),
+    "cd_top_head": ("{t2} ({t1})", "{t2} ({t1})"),
+    # workbook properties
+    "wb_title": ("Harvest statistics {d}", "สถิติการเก็บเกี่ยว {d}"),
+    "wb_subject": ("Harvest statistics per boundary unit, report date {d}, areas in {u}",
+                   "สถิติการเก็บเกี่ยวรายหน่วยขอบเขต วันที่รายงาน {d} พื้นที่เป็น{u}"),
+}
+
+
+def tr(key, **kw):
+    """The text `key` of TEXTS in the language of the workbook being written, filled with kw."""
+    text = TEXTS[key][1 if _VIEW["lang"] == "th" else 0]
+    return text.format(**kw) if kw else text
+
+
+def language_code(v, default=None):
+    """'en' / 'th' from en, english, th, thai, 1, 2 ...; None (or default) for anything else."""
+    if v is None:
+        return default
+    return LANGUAGE_WORDS.get(str(v).strip().casefold(), default)
+
+
+def default_decimals(unit):
+    """Decimals shown when none are chosen: AREA_DECIMALS, but km2 keeps its own (6): with 2 most fields show 0.00."""
+    unit = pc.get_unit(unit) if not hasattr(unit, "decimals") else unit
+    return unit.decimals if unit.key == "km2" else AREA_DECIMALS
+
+
+def check_decimals(v):
+    """The number of decimals shown for areas, 0 to MAX_DECIMALS (UserError otherwise)."""
+    try:
+        d = int(str(v).strip())
+    except (TypeError, ValueError):
+        d = -1
+    if not 0 <= d <= MAX_DECIMALS or str(v).strip().lstrip("+") != str(d):
+        raise UserError(f"decimals must be a whole number from 0 to {MAX_DECIMALS} (got {v!r})")
+    return d
+
+
+@contextlib.contextmanager
+def workbook_view(lang="en", decimals=AREA_DECIMALS):
+    """Write the workbook in this language and with this number of decimals for areas."""
+    old = dict(_VIEW)
+    _VIEW.update(lang=lang if lang in LANGUAGES else "en", dec=AREA_DECIMALS if decimals is None else int(decimals))
+    try:
+        yield
+    finally:
+        _VIEW.update(old)
+
+
+def class_name(name):
+    """A class name typed by the user, in the workbook's language when TEXTS knows it ('Cloud' -> 'เมฆ' in Thai);
+    otherwise (and any bare code such as '331') as it is."""
+    if name is None or _VIEW["lang"] == "en":
+        return name
+    key = str(name).strip().casefold()
+    for k, (en, th) in TEXTS.items():
+        if k.startswith("cls_") and en.casefold() == key:
+            return th
+    return name
+
+
+def unit_text(unit):
+    """The unit as written in a sentence of the workbook ('acres', 'ไร่' ...)."""
+    key = f"unit_{getattr(unit, 'key', unit)}"
+    return tr(key) if key in TEXTS else getattr(unit, "text", str(unit))
+
+
+def text_width(v):
+    """Width of a value in characters as a column shows it: Thai tone marks and upper / lower vowels (combining
+    marks) take no room of their own."""
+    t = str(v)
+    if t.isascii():
+        return len(t)
+    return sum(1 for ch in t if not unicodedata.combining(ch) and unicodedata.category(ch) != "Mn")
+
+
+def n_days(n):
+    return tr("day" if n == 1 else "days", n=f"{n:,}")
+
+
+def sheet_name(key):
+    return tr(key)
 
 
 def warn(msgs, text):
@@ -172,7 +466,7 @@ def clean_text(s, limit=None):
 def shown(v):
     """A level value as shown in a cell."""
     if v is None:
-        return NO_VALUE
+        return tr("no_value")
     return clean_text(v) if isinstance(v, str) else v
 
 
@@ -2366,13 +2660,23 @@ def merge_labels(old, new):
     return out
 
 
+def label_name(text, d):
+    """'Cloud on 05-01-2026' (or its Thai form) for the date d -> 'Cloud'; None when the text has no such tail."""
+    for en_th in TEXTS["on_date"]:
+        tail = en_th.format(name="", d=dmy(d))
+        if text.endswith(tail) and text[:-len(tail)].strip():
+            return text[:-len(tail)].strip()
+    return None
+
+
 def code_label(code, labels):
-    """The name the user gave a code (the last renamed header ending in ' on DD-MM-YYYY'), else None."""
+    """The name the user gave a code (the last renamed header ending in ' on DD-MM-YYYY', in English or Thai),
+    else None."""
     best = None
     for (c, d), text in sorted(labels.items(), key=lambda kv: kv[0][1]):
-        tail = f" on {dmy(d)}"
-        if c == code and text.endswith(tail) and text[:-len(tail)].strip():
-            best = text[:-len(tail)].strip()
+        name = label_name(text, d) if c == code else None
+        if name is not None:
+            best = name
     return best
 
 
@@ -2571,39 +2875,58 @@ class Table3:
     def level_cells(self, key, n=None):
         n = self.nl if n is None else n
         if key == OUTSIDE_KEY:
-            return [OUTSIDE] + [None] * (n - 1)
+            return [tr("outside")] + [None] * (n - 1)
         return [shown(v) for v in key[:n]]
 
     def at(self, key, d, code=None):
         by = self.values.get(key, {}).get(d, {})
         return by.get(code, 0.0) if code is not None else sum(by.values())
 
+    shown_dec = None      # decimals shown in the workbook: set when the table is written (see numbers)
+
     def numbers(self, key):
-        """Every number of one row: total, harvested per period, other codes, cumulative harvested."""
+        """Every number of one row: total, harvested per period, other codes, cumulative harvested.
+        With shown_dec set (the workbook's decimals), a period, a total or another class below zero that rounds to
+        zero at those decimals is 0 (it would show as '-0.00'); harvested = the sum of the periods and remaining = total - harvested, at least
+        0, exactly as the formulas of the workbook compute them."""
         last = self.dates[-1]
         total = self.at(key, last)
         cum = [self.at(key, d, HARVEST) for d in self.dates]
         period = [c - (cum[i - 1] if i else 0.0) for i, c in enumerate(cum)]
         other = {(c, d): self.at(key, d, c) for d in self.dates for c in self.other[d]}
+        if self.shown_dec is None:
+            return {"total": total, "cum": cum, "period": period, "other": other, "harvested": cum[-1],
+                    "remaining": total - cum[-1]}
+        half = 0.5 * 10 ** -self.shown_dec
+        period = [0.0 if -half < p < 0 else p for p in period]
+        other = {c: 0.0 if -half < v < 0 else v for c, v in other.items()}     # (float noise of an overlay)
+        total = 0.0 if -half < total < 0 else total
+        run, cum = 0.0, []
+        for p in period:
+            run += p
+            cum.append(run)
         return {"total": total, "cum": cum, "period": period, "other": other, "harvested": cum[-1],
-                "remaining": total - cum[-1]}
+                "remaining": max(0.0, total - cum[-1])}
 
     def header_texts(self, titles):
         last = dmy(self.dates[-1])
-        cols = list(titles) + ["Total Crop Area"]
+        cols = list(titles) + [tr("h_total")]
         code_cols = []
         for d in self.dates:
-            cols.append(f"Crop Harvested on {dmy(d)}")
+            cols.append(tr("h_period", d=dmy(d)))
             for c in self.other[d]:
-                default = f"{c} on {dmy(d)}"
                 text = self.labels.get((c, d))
                 if text is None:
                     lab = code_label(c, self.labels)
-                    text = f"{lab} on {dmy(d)}" if lab else default
+                    text = tr("on_date", name=class_name(lab) or c, d=dmy(d))
+                else:
+                    name = label_name(text, d)
+                    if name is not None:                 # a name given for the code: in the workbook's language
+                        text = tr("on_date", name=class_name(name), d=dmy(d))
                 code_cols.append({"code": c, "date": d, "col": len(cols) + 1, "header": text})
                 cols.append(text)
-        cols += [f"Total Harvested Crop ({last})", f"Total Remaining Crop ({last})",
-                 f"Total Harvested Crop % ({last})", f"Total Remaining Crop % ({last})"]
+        cols += [tr("h_harvested", d=last), tr("h_remaining", d=last), tr("h_harvested_pct", d=last),
+                 tr("h_remaining_pct", d=last)]
         cols = unique_headers(cols)
         for c in code_cols:
             c["header"] = cols[c["col"] - 1]
@@ -2663,21 +2986,81 @@ class Table3:
 
 
 # ---------------------------------------------------------------- workbook helpers
+class Fx:
+    """A live formula for a cell: `text` is the Excel formula without '=' ({r} = the cell's own row, {r0} / {r1} =
+    first / last data row of its table) and `value` is what it gives, computed by the tool. The value is saved as
+    the cell's cached result (save_atomic), so every program shows the number at once, also one that does not
+    calculate; Excel recalculates the formulas when the file is opened."""
+    __slots__ = ("text", "value")
+
+    def __init__(self, text, value):
+        self.text, self.value = text, value
+
+
+def plain(v):
+    """The value of a cell: an Fx gives its computed value."""
+    return v.value if isinstance(v, Fx) else v
+
+
+def set_formula(ws, cell, text, value):
+    """Make `cell` a formula (text without '=') and remember its value as the cached result."""
+    cell.value = "=" + text
+    ws.parent.__dict__.setdefault("_cached_values", {}).setdefault(ws.title, {})[cell.coordinate] = value
+    return cell
+
+
 def put(ws, r, c, v, **style):
-    """Write one cell; text is always text (a value starting with '=' never becomes a formula)."""
-    if isinstance(v, str):
-        v = ILLEGAL_CHARACTERS_RE.sub("", v)
-    cell = ws.cell(row=r, column=c, value=v)
-    if isinstance(v, str):
-        cell.data_type = "s"
+    """Write one cell; text is always text (a value starting with '=' never becomes a formula); an Fx is a
+    formula (see Fx)."""
+    if isinstance(v, Fx):
+        cell = set_formula(ws, ws.cell(row=r, column=c), v.text, v.value)
+    else:
+        if isinstance(v, str):
+            v = ILLEGAL_CHARACTERS_RE.sub("", v)
+        cell = ws.cell(row=r, column=c, value=v)
+        if isinstance(v, str):
+            cell.data_type = "s"
     for k, val in style.items():
         setattr(cell, k, val)
     return cell
 
 
-@functools.lru_cache(maxsize=None)
+def put_styled(ws, cache, r, c, v, **style):
+    """put() for many cells: the style (font, fill, border, number format, alignment) is built once per
+    combination and copied into each cell, several times faster than setting its parts cell by cell. The style
+    objects come from cached helpers (font, fill, the border constants), so their ids are a safe key."""
+    key = tuple((k, val if isinstance(val, str) else id(val)) for k, val in style.items())
+    st = cache.get(key)
+    if st is None:
+        tmp = Cell(ws)
+        for k, val in style.items():
+            setattr(tmp, k, val)
+        st = cache[key] = (tmp._style, tuple(style.values()))      # (the objects are kept alive with the key)
+    if isinstance(v, Fx):
+        cell = set_formula(ws, ws.cell(row=r, column=c), v.text, v.value)
+    else:
+        if isinstance(v, str):
+            v = ILLEGAL_CHARACTERS_RE.sub("", v)
+        cell = ws.cell(row=r, column=c, value=v)
+        if isinstance(v, str):
+            cell.data_type = "s"
+    cell._style = copy.copy(st[0])
+    return cell
+
+
 def font(size=10, bold=False, color=C_INK, italic=False):
-    return Font(name=FONT, size=size, bold=bold, color=color, italic=italic)
+    return _font(LANG_FONTS[_VIEW["lang"]], size, bold, color, italic)
+
+
+@functools.lru_cache(maxsize=None)
+def _font(face, size, bold, color, italic):
+    return Font(name=face, size=size, bold=bold, color=color, italic=italic)
+
+
+def face():
+    """Typeface of chart texts: Latin and complex-script (Thai) letters."""
+    f = LANG_FONTS[_VIEW["lang"]]
+    return {"latin": DFont(typeface=f), "cs": DFont(typeface=f)}
 
 
 @functools.lru_cache(maxsize=None)
@@ -2690,8 +3073,10 @@ MED = Side(style="medium", color=C_HEAD)
 B_BOTTOM_THIN, B_BOTTOM_MED, B_TOP_BOTTOM_MED = Border(bottom=THIN), Border(bottom=MED), Border(top=MED, bottom=MED)
 
 
-def area_format(unit):
-    d = unit.decimals
+def area_format(unit=None):
+    """Number format of an area: AREA_DECIMALS (or the --decimals of the run) decimals, for every unit. Only the
+    display: the cell holds the exact value, so sums stay exact."""
+    d = _VIEW["dec"]
     f = "#,##0" + ("." + "0" * d if d else "")
     return f"{f};-{f};{f}"
 
@@ -2699,9 +3084,43 @@ def area_format(unit):
 PCT = "0.0%"
 
 
-def write_table(ws, start_row, header, rows, totals, n_levels, unit, title_line, neg_cols=(), pct_cols=()):
-    """A styled table: a line above the header, the header, the rows, a Totals row. Returns
-    (header row, last row, negative cells written)."""
+def row_formulas(tab, c0):
+    """Formulas of a table row whose numbers start at column c0 (1-based; the 'Total Crop Area' column) in the
+    order of Table3.row_values: {column: template}. Total harvested = the sum of the period columns, remaining =
+    total - harvested, the two % = harvested / total and remaining / total (empty without crop). Only references
+    to the same row, so sorting or filtering the rows keeps them right."""
+    L = get_column_letter
+    T, c, periods = L(c0), c0 + 1, []
+    for d in tab.dates:
+        periods.append(L(c))
+        c += 1 + len(tab.other[d])
+    H, R = L(c), L(c + 1)
+    return {c: "SUM(" + ",".join(f"{p}{{r}}" for p in periods) + ")",
+            c + 1: f"MAX(0,{T}{{r}}-{H}{{r}})",
+            c + 2: f'IF({T}{{r}}>0,{H}{{r}}/{T}{{r}},"")',
+            c + 3: f'IF({T}{{r}}>0,{R}{{r}}/{T}{{r}},"")'}
+
+
+def total_formulas(row_fx, first, last):
+    """Formulas of the Totals row: SUBTOTAL(9, column) for the area columns first..last (it adds up the rows shown,
+    so it follows a filter) and the two % of the totals row itself."""
+    out = {c: f"SUBTOTAL(9,{get_column_letter(c)}{{r0}}:{get_column_letter(c)}{{r1}})" for c in range(first, last + 1)}
+    pcts = sorted(row_fx)[-2:]
+    out.update({c: row_fx[c] for c in pcts})
+    return out
+
+
+def as_fx(template, value, r, r0=None, r1=None):
+    """An Fx from a template; a % without a whole (None) gives the empty text, as the formula does."""
+    return Fx(template.format(r=r, r0=r0, r1=r1), "" if value is None else value)
+
+
+def write_table(ws, start_row, header, rows, totals, n_levels, unit, title_line, neg_cols=(), pct_cols=(),
+                row_fx=None, tot_fx=None):
+    """A styled table: a line above the header, the header, the rows, a Totals row. row_fx / tot_fx = formulas of
+    the body rows / the Totals row ({column: template}, see row_formulas); without them every cell is a value.
+    Returns (header row, last row, negative cells written)."""
+    row_fx, tot_fx = row_fx or {}, (tot_fx or {}) if rows else {}
     put(ws, start_row, 1, title_line, font=font(10, italic=True, color=C_INK2))
     hr = start_row + 1
     for c, h in enumerate(header, 1):
@@ -2712,32 +3131,45 @@ def write_table(ws, start_row, header, rows, totals, n_levels, unit, title_line,
     af = area_format(unit)
     negs = 0
     r = hr
+    cache = {}
+    f_body, f_neg, fill_neg = font(10), font(10, True, C_NEG_INK), fill(C_NEG_FILL)
+    nfs = [None] * n_levels + [PCT if c in pct_cols else af for c in range(n_levels + 1, len(header) + 1)]
+    dec = _VIEW["dec"]
     for i, cells in enumerate(rows):
         r += 1
         band = fill(C_BAND) if i % 2 else None
         for c, v in enumerate(cells, 1):
-            cell = put(ws, r, c, v, font=font(10), border=B_BOTTOM_THIN)
+            if c in row_fx:
+                v = as_fx(row_fx[c], v, r)
+            style = {"font": f_body, "border": B_BOTTOM_THIN}
             if band is not None:
-                cell.fill = band
+                style["fill"] = band
+            nf = nfs[c - 1] if c - 1 < len(nfs) else None
             if c > n_levels:
-                cell.number_format = PCT if c in pct_cols else af
-                if c in neg_cols and isinstance(v, float) and round(v, unit.decimals) < 0:
-                    cell.fill = fill(C_NEG_FILL)
-                    cell.font = font(10, True, C_NEG_INK)
+                style["number_format"] = nf or af
+                pv = plain(v)
+                if c in neg_cols and isinstance(pv, float) and round(pv, dec) < 0:
+                    style["fill"] = fill_neg
+                    style["font"] = f_neg
                     negs += 1
+            put_styled(ws, cache, r, c, v, **style)
     r += 1
+    r0 = hr + 1
     for c, v in enumerate(totals, 1):
+        if c in tot_fx:
+            v = as_fx(tot_fx[c], v, r, r0, r - 1)
         cell = put(ws, r, c, v, font=font(10, True), fill=fill(C_TOTAL), border=B_TOP_BOTTOM_MED)
+        v = plain(v)
         if c > n_levels:
             cell.number_format = PCT if c in pct_cols else af
-            if c in neg_cols and isinstance(v, float) and round(v, unit.decimals) < 0:
+            if c in neg_cols and isinstance(v, float) and round(v, _VIEW["dec"]) < 0:
                 cell.fill = fill(C_NEG_FILL)
                 cell.font = font(10, True, C_NEG_INK)
     widths = []
     for c, h in enumerate(header, 1):
         if c <= n_levels:
-            longest = max([len(str(x[c - 1])) for x in rows if x[c - 1] is not None] + [len("Totals"), 8])
-            w = min(max(longest + 2, min(len(h), 18) + 2), 45)
+            longest = max([text_width(x[c - 1]) for x in rows if x[c - 1] is not None] + [text_width(tr("totals")), 8])
+            w = min(max(longest + 2, min(text_width(h), 18) + 2), 45)
         else:
             w = 16 if c in pct_cols else 17
         widths.append(w)
@@ -2759,7 +3191,7 @@ def stats_rows(tab, n, titles):
     for g, nums in tab.grouped(n):
         rows.append(tab.level_cells(g, n) + tab.row_values(nums))
     tot = tab.totals()
-    trow = ["Totals"] + [None] * (n - 1) + tab.row_values(tot)
+    trow = [tr("totals")] + [None] * (n - 1) + tab.row_values(tot)
     return rows, trow
 
 
@@ -2793,9 +3225,8 @@ def field_sheet(fs, unit):
     idc = fs.get("id_cols") or [fs["id_col"]]
     head, _ = tab.header_texts(idc)
     per_report = head[len(idc) + 1:-4]
-    header = unique_headers(list(idc) + list(fs["columns"]) + list(lt) + ["Survey Area", "Crop Area in Field"]
-                            + per_report + head[-4:] + ["Harvest Status", "Harvest Start Date",
-                                                       "Harvest Completion Date"])
+    header = unique_headers(list(idc) + list(fs["columns"]) + list(lt) + [tr("h_survey"), tr("h_crop_in_field")]
+                            + per_report + head[-4:] + [tr("h_status"), tr("h_start"), tr("h_done")])
     n_text = len(idc) + len(fs["columns"]) + len(lt)
     kinds = (["text"] * n_text + ["area"] * (2 + len(per_report) + 2) + ["pct", "pct"]
              + ["status", "date", "date"])
@@ -2819,19 +3250,32 @@ def field_sheet(fs, unit):
         s = fs["survey"].get(k)
         survey_total += s or 0.0
         unit_key = fs.get("units", {}).get(k)
-        levels = ([shown(v) for v in unit_key] if unit_key is not None else [NO_VALUE] * len(lt)) if lt else []
+        levels = ([shown(v) for v in unit_key] if unit_key is not None else [tr("no_value")] * len(lt)) if lt else []
         vals = tab.row_values(nums)
         rows.append([shown(v) for v in k] + list(fs["attrs"].get(k, no_attr)) + levels + [s] + vals
                     + [status, start, done])
     onums = tab.numbers(OUTSIDE_KEY)
     total = _sum_nums(total, onums)
-    rows.append([F_OUTSIDE] + [None] * (len(idc) - 1) + no_attr + [None] * len(lt) + [None] + tab.row_values(onums)
+    rows.append([tr("outside_fields")] + [None] * (len(idc) - 1) + no_attr + [None] * len(lt) + [None] + tab.row_values(onums)
                 + [None, None, None])
-    trow = ["Totals"] + [None] * (n_text - 1) + [survey_total] + tab.row_values(total) + [None, None, None]
+    trow = [tr("totals")] + [None] * (n_text - 1) + [survey_total] + tab.row_values(total) + [None, None, None]
     facts = {"fields": len(keys), "no_crop": counts[ST_NONE], "status": counts, "rows": len(rows),
              "crop_in_fields": total["total"] - onums["total"], "outside": onums["total"],
              "sheet_total": total["total"]}
     return header, rows, trow, kinds, neg, facts
+
+
+STATUS_KEYS = {ST_NONE: "st_none", ST_NOT: "st_not", ST_BEING: "st_being", ST_DONE: "st_done", ST_GONE: "st_gone"}
+
+
+def status_text(status):
+    """A harvest status as written in the workbook (the tool counts with the English constants)."""
+    return tr(STATUS_KEYS[status]) if status in STATUS_KEYS else status
+
+
+def wb_cache(ws):
+    """{cell: value} of the formulas of the sheet ws (their cached results, see Fx)."""
+    return ws.parent.__dict__.setdefault("_cached_values", {}).setdefault(ws.title, {})
 
 
 def write_field_sheet(ws, fs, unit):
@@ -2840,20 +3284,17 @@ def write_field_sheet(ws, fs, unit):
     tab = fs["tab"]
     last = dmy(tab.dates[-1])
     idc = fs.get("id_cols") or [fs["id_col"]]
-    first = (f"All areas in {unit.text}. Report date {last}. One row per field id of the field survey layer "
-             f"{fs['name']} (column {fs['id_col']}), also the fields without crop." if len(idc) == 1 else
-             f"All areas in {unit.text}. Report date {last}. One row per field of the field survey layer "
-             f"{fs['name']}; a field is identified by the two columns {' and '.join(idc)} together (the id starts "
-             f"again in each {idc[0]}). Also the fields without crop.")
+    u = unit_text(unit)
+    first = (tr("f_line1", u=u, d=last, name=fs["name"], col=fs["id_col"]) if len(idc) == 1 else
+             tr("f_line1_two", u=u, d=last, name=fs["name"], cols=tr("and").join(idc), group=idc[0]))
     lines = [first,
-             "Harvest status: P = total harvested % rounded to a whole percent (other classes, e.g. cloud, count as "
-             f"not harvested). No crop in the field = '{ST_NONE}'; P = 0: '{ST_NOT}'; P = 1 to 99: '{ST_BEING}'; "
-             f"P = 100: '{ST_DONE}'.",
-             "Harvest start date = the first report from which P stays at 1 or more; harvest completion date = the "
-             "first report from which P stays at 100. Empty until then.",
-             f"Crop the map finds outside every field of the survey is the row '{F_OUTSIDE}'."]
-    if fs.get("late_start"):
-        lines.append(fs["late_start"])
+             tr("f_line2", none=status_text(ST_NONE), not_=status_text(ST_NOT), being=status_text(ST_BEING),
+                done=status_text(ST_DONE)),
+             tr("f_line3"),
+             tr("f_line4", row=tr("outside_fields"))]
+    late = fs.get("late_start")
+    if late:
+        lines.append(tr("f_late", d=dmy(late["date"]), n=pc.plural(late["n"], "report"), k=late["n"]))
     for i, t in enumerate(lines, 1):
         put(ws, i, 1, t, font=font(10, italic=True, color=C_INK2))
     hr = len(lines) + 1
@@ -2865,8 +3306,13 @@ def write_field_sheet(ws, fs, unit):
                                 wrap_text=True))
     ws.row_dimensions[hr].height = 45
     fmt = {"area": area_format(unit), "pct": PCT, "date": DATE_FMT}
-    nd = unit.decimals
+    nd = _VIEW["dec"]
     styles = {}
+    c_survey = kinds.index("area") + 1                  # 'Survey Area'; 'Crop Area in Field' is the next column
+    row_fx = row_formulas(tab, c_survey + 1)
+    tot_fx = total_formulas(row_fx, c_survey, max(row_fx) - 2) if rows else {}
+    c_status = kinds.index("status") + 1
+    cached = wb_cache(ws)
 
     def style(number_format, banded, negative):
         """A ready style of a body cell (font, border, fill, number format), built once and copied into every
@@ -2891,7 +3337,13 @@ def write_field_sheet(ws, fs, unit):
         banded = bool(i % 2)
         for c, v in enumerate(cells, 1):
             nf = col_fmt[c - 1]
-            if v is None:
+            if c in row_fx:                              # a formula (and its value as the cached result)
+                cell = ws.cell(row=r, column=c, value="=" + row_fx[c].format(r=r))
+                cached[cell.coordinate] = "" if v is None else v
+            elif c == c_status and v is not None:
+                cell = ws.cell(row=r, column=c, value=status_text(v))
+                cell.data_type = "s"
+            elif v is None:
                 cell = ws.cell(row=r, column=c)
             else:
                 if isinstance(v, str):
@@ -2904,6 +3356,8 @@ def write_field_sheet(ws, fs, unit):
             cell._style = style(nf, banded, c in neg and isinstance(v, float) and round(v, nd) < 0)
     r += 1
     for c, v in enumerate(trow, 1):
+        if c in tot_fx:
+            v = as_fx(tot_fx[c], v, r, hr + 1, r - 1)
         cell = put(ws, r, c, v, font=font(10, True), fill=fill(C_TOTAL), border=B_TOP_BOTTOM_MED)
         if kinds[c - 1] in fmt:
             cell.number_format = fmt[kinds[c - 1]]
@@ -2911,8 +3365,9 @@ def write_field_sheet(ws, fs, unit):
     for c, h in enumerate(header, 1):
         k = kinds[c - 1]
         if k == "text":
-            longest = max([len(str(x[c - 1])) for x in sample if x[c - 1] is not None] + [len("Totals"), 8])
-            w = min(max(longest + 2, min(len(h), 18) + 2), 45)
+            longest = max([text_width(x[c - 1]) for x in sample if x[c - 1] is not None]
+                          + [text_width(tr("totals")), 8])
+            w = min(max(longest + 2, min(text_width(h), 18) + 2), 45)
         else:
             w = {"pct": 16, "status": 22, "date": 13}.get(k, 17)
         ws.column_dimensions[get_column_letter(c)].width = w
@@ -2929,7 +3384,7 @@ def write_field_sheet(ws, fs, unit):
 
 # ---------------------------------------------------------------- charts
 def chart_text(size=900, bold=False, color=C_INK2):
-    cp = CharacterProperties(latin=DFont(typeface=FONT), sz=size, b=bold, solidFill=color)
+    cp = CharacterProperties(**face(), sz=size, b=bold, solidFill=color)
     return RichText(p=[Paragraph(pPr=ParagraphProperties(defRPr=cp), endParaRPr=cp)])
 
 
@@ -2939,7 +3394,7 @@ def style_chart(ch, title, x_title=None, y_title=None):
     ch.style = 2
     ch.title.overlay = False
     ch.title.tx.rich.p[0].pPr = ParagraphProperties(defRPr=CharacterProperties(
-        latin=DFont(typeface=FONT), sz=1100, b=True, solidFill=C_INK))
+        **face(), sz=1100, b=True, solidFill=C_INK))
     ch.graphical_properties = GraphicalProperties(ln=LineProperties(solidFill=C_LINE))
     if ch.legend is not None:
         ch.legend.overlay = False
@@ -2956,12 +3411,12 @@ def style_chart(ch, title, x_title=None, y_title=None):
             ch.x_axis.title = x_title
             ch.x_axis.title.overlay = False
             ch.x_axis.title.tx.rich.p[0].pPr = ParagraphProperties(defRPr=CharacterProperties(
-                latin=DFont(typeface=FONT), sz=900, b=False, solidFill=C_INK2))
+                **face(), sz=900, b=False, solidFill=C_INK2))
         if y_title:
             ch.y_axis.title = y_title
             ch.y_axis.title.overlay = False
             ch.y_axis.title.tx.rich.p[0].pPr = ParagraphProperties(defRPr=CharacterProperties(
-                latin=DFont(typeface=FONT), sz=900, b=False, solidFill=C_INK2))
+                **face(), sz=900, b=False, solidFill=C_INK2))
 
 
 def color_series(s, color, line=False):
@@ -3015,34 +3470,49 @@ def build_workbook(tab, levels, unit, area_crs, meta, report_info, previous_name
                    fvalues=None):
     """The whole workbook (openpyxl Workbook) and facts for the result block. fs = the field sheet (see
     field_sheet) or None: then the workbook is exactly as without a field survey. fvalues = per-field history kept
-    in the hidden sheet without writing the field sheet (workbook_from_saved)."""
+    in the hidden sheet without writing the field sheet (workbook_from_saved). The language and the decimals of
+    areas are meta['language'] ('en' / 'th') and meta['decimals'] (default English, AREA_DECIMALS)."""
+    lang = meta.get("language") or "en"
+    meta["language"] = lang
+    meta["decimals"] = default_decimals(unit) if meta.get("decimals") is None else int(meta["decimals"])
+    with workbook_view(lang, meta["decimals"]):
+        return _build_workbook(tab, levels, unit, area_crs, meta, report_info, previous_name, pivot, fs, fvalues)
+
+
+def _build_workbook(tab, levels, unit, area_crs, meta, report_info, previous_name, pivot, fs, fvalues):
     wb = openpyxl.Workbook()
     titles = [lv["title"] for lv in levels]
     last = tab.dates[-1]
     nl = tab.nl
-    uname = unit.text
+    uname = unit_text(unit)
     facts = {}
 
     # ---- Stats
     dash = wb.active
-    dash.title = "Dashboard"
-    st = wb.create_sheet("Stats")
+    dash.title = sheet_name("sheet_dashboard")
+    st = wb.create_sheet(sheet_name("sheet_stats"))
     header, code_cols = tab.header_texts(titles)
     rows, trow = stats_rows(tab, nl, titles)
     neg, pct = column_roles(tab, nl)
-    line = f"All areas in {uname}. Report date {dmy(last)}."
-    hr, _, negs = write_table(st, 1, header, rows, trow, nl, unit, line, neg, pct)
+    line = tr("stats_line", u=uname, d=dmy(last))
+    row_fx = row_formulas(tab, nl + 1)
+    tot_fx = total_formulas(row_fx, nl + 1, max(row_fx) - 2)
+    hr, last_row, negs = write_table(st, 1, header, rows, trow, nl, unit, line, neg, pct, row_fx, tot_fx)
     facts["negatives"] = negs
     facts["rows"] = len(rows)
-    meta["code_columns"] = {"sheet": "Stats", "row": hr, "columns": code_cols, "all_headers": header}
+    meta["code_columns"] = {"sheet": st.title, "row": hr, "columns": code_cols, "all_headers": header}
+    # where the Dashboard and the chart numbers find the table (their formulas read it)
+    link = {"sheet": st.title, "r0": hr + 1, "r1": last_row - 1, "nl": nl, "total": nl + 1,
+            "harvested": max(row_fx) - 3, "remaining": max(row_fx) - 2, "periods": sorted(neg),
+            "ok": exact_safe(tab)}
 
     # ---- Field data (only with a field survey)
     if fs is not None:
         pc.tick(f"writing the sheet '{FIELD_SHEET}'")
-        facts["fields"] = write_field_sheet(wb.create_sheet(FIELD_SHEET), fs, unit)
+        facts["fields"] = write_field_sheet(wb.create_sheet(sheet_name("sheet_fields")), fs, unit)
 
     # ---- Pivot
-    pv = wb.create_sheet("Pivot")
+    pv = wb.create_sheet(sheet_name("sheet_pivot"))
     pv.sheet_view.showGridLines = False
     pivot_ref = write_pivot_cells(pv, tab, unit, header)
     if pivot:
@@ -3050,19 +3520,20 @@ def build_workbook(tab, levels, unit, area_crs, meta, report_info, previous_name
     facts["pivot"] = bool(pivot)
 
     # ---- Chart data + Dashboard
-    cd = wb.create_sheet("Chart data")
+    cd = wb.create_sheet(sheet_name("sheet_chart"))
     cd.sheet_state = "hidden"            # the charts need their numbers in cells; nobody has to look at them
-    write_dashboard(dash, cd, dashboard_results(tab, titles, unit, area_crs, report_info, previous_name,
-                                                bool(meta.get("cut_levels"))))
+    res = dashboard_results(tab, titles, unit, area_crs, report_info, previous_name, bool(meta.get("cut_levels")))
+    res["link"] = link
+    write_dashboard(dash, cd, res)
 
     write_data_sheet(wb, meta, tab.values, fs["tab"].values if fs is not None else fvalues)
-    wb.properties.title = f"Harvest statistics {dmy(last)}"
-    wb.properties.subject = f"Harvest statistics per boundary unit, report date {dmy(last)}, areas in {uname}"
+    wb.properties.title = tr("wb_title", d=dmy(last))
+    wb.properties.subject = tr("wb_subject", d=dmy(last), u=uname)
     wb.properties.creator = None
     wb.properties.lastModifiedBy = None
     wb.active = 0
     for ws in wb.worksheets:
-        ws.sheet_view.tabSelected = ws.title == "Dashboard"
+        ws.sheet_view.tabSelected = ws.title == dash.title
     return wb, facts
 
 
@@ -3085,7 +3556,7 @@ def pivot_tree(tab):
         kids = [g for g in lookup[depth] if depth == 0 or ((g == OUTSIDE_KEY) == (prefix == OUTSIDE_KEY)
                                                            and (g == OUTSIDE_KEY or g[:depth] == prefix))]
         for g in sorted(kids, key=lambda g: order(g, depth)):
-            value = (OUTSIDE if depth == 0 else None) if g == OUTSIDE_KEY else shown(g[depth])
+            value = (tr("outside") if depth == 0 else None) if g == OUTSIDE_KEY else shown(g[depth])
             out.append((depth, value, lookup[depth][g]))
             if depth + 1 < nl:
                 walk(g, depth + 1, out)
@@ -3093,12 +3564,15 @@ def pivot_tree(tab):
     return walk((), 0, [])
 
 
+PIVOT_PCT_COLS = 2            # the two % columns at the end of 'Stats' are not fields of the pivot
+
+
 def pivot_columns(tab, header):
-    """(titles of the value columns shown in the pivot, their captions): 'Total Crop Area' and every per-date
-    column of the Stats sheet. The four total columns at the end (total harvested, total remaining and their %)
-    are fields of the pivot too, but not ticked: the user adds them from the field list when wanted."""
-    cols = header[tab.nl:len(header) - 4]
-    return cols, [f"Sum of {h}" for h in cols]
+    """(titles of the value columns shown in the pivot, their captions): 'Total Crop Area', every per-date column
+    of the Stats sheet, the total harvested and the total remaining crop. The two % columns are left out of the
+    pivot: a pivot adds them up, and a sum of percentages is no percentage."""
+    cols = header[tab.nl:len(header) - PIVOT_PCT_COLS]
+    return cols, [tr("p_sum", h=h) for h in cols]
 
 
 def write_pivot_cells(pv, tab, unit, header):
@@ -3110,16 +3584,12 @@ def write_pivot_cells(pv, tab, unit, header):
     titles = tab.levels_titles
     cols, captions = pivot_columns(tab, header)
     last = dmy(tab.dates[-1])
-    put(pv, 1, 1, "Harvest by " + " and ".join(titles), font=font(14, True))
-    lines = [f"Each row is one {titles[0]}"
-             + (f"; the rows under it are its {titles[1]}" if nl > 1 else "")
-             + f". All areas in {unit.text}. The last row is the whole area.",
-             "Columns: total crop area, then the area harvested in each period (from the report before to that "
-             "date).",
-             "This is a pivot table on the sheet 'Stats'. The field list on the right opens when a cell of the "
-             "table is selected: tick a field to add its column,",
-             f"for example the total harvested or the remaining crop on {last}. Click a - or + beside a name to "
-             "close or open it."]
+    put(pv, 1, 1, tr("p_title", levels=tr("and").join(str(t) for t in titles)), font=font(14, True))
+    lines = [tr("p_line1", t1=titles[0]) + (tr("p_line1b", t2=titles[1]) if nl > 1 else "")
+             + tr("p_line1c", u=unit_text(unit)),
+             tr("p_line2", d=last),
+             tr("p_line3", st=sheet_name("sheet_stats")),
+             tr("p_line4")]
     for i, text in enumerate(lines):
         put(pv, 2 + i, 1, text, font=font(10, color=C_INK2))
     top = PIVOT_TOP
@@ -3133,22 +3603,21 @@ def write_pivot_cells(pv, tab, unit, header):
     nv = len(cols)
     r = top
     tree = pivot_tree(tab)
+    cache, aligns, band = {}, {}, fill(C_BAND)
     for depth, value, nums in tree:
         r += 1
         parent = depth < nl - 1
-        cell = put(pv, r, 1, BLANK if value is None else value, font=font(10, parent),
-                   alignment=Alignment(indent=depth, horizontal="left"))
-        if parent and nl > 1:
-            cell.fill = fill(C_BAND)
+        al = aligns.get(depth) or aligns.setdefault(depth, Alignment(indent=depth, horizontal="left"))
+        extra = {"fill": band} if parent and nl > 1 else {}
+        put_styled(pv, cache, r, 1, tr("blank") if value is None else value, font=font(10, parent), alignment=al,
+                   **extra)
         for j, v in enumerate(tab.row_values(nums)[:nv]):
-            c2 = put(pv, r, 2 + j, v, font=font(10, parent), number_format=af)
-            if parent and nl > 1:
-                c2.fill = fill(C_BAND)
+            put_styled(pv, cache, r, 2 + j, v, font=font(10, parent), number_format=af, **extra)
     r += 1
-    put(pv, r, 1, "Grand Total", font=font(10, True), fill=fill(C_TOTAL), border=Border(top=MED))
+    put(pv, r, 1, tr("p_grand"), font=font(10, True), fill=fill(C_TOTAL), border=Border(top=MED))
     for j, v in enumerate(tab.row_values(tab.totals())[:nv]):
         put(pv, r, 2 + j, v, font=font(10, True), fill=fill(C_TOTAL), border=Border(top=MED), number_format=af)
-    longest = max([len(str(t[1])) + 2 * t[0] for t in tree] + [len(caption), 14])
+    longest = max([text_width(t[1]) + 2 * t[0] for t in tree] + [text_width(caption), 14])
     pv.column_dimensions["A"].width = min(longest + 3, 50)
     for j in range(nv):
         pv.column_dimensions[get_column_letter(2 + j)].width = 17
@@ -3173,7 +3642,7 @@ def add_pivot(pv, st, tab, header, rows, hr, pivot_ref, wb):
     nl = tab.nl
     cols, captions = pivot_columns(tab, header)
     nv = len(cols)                                        # value columns shown
-    nf = len(header)                                      # every column of the table is a field
+    nf = len(header) - PIVOT_PCT_COLS                     # every column of the table but the two % is a field
     fields, idx, as_text = [], [], []
     for j in range(nf):
         vals = [rv[j] for rv in rows]
@@ -3190,7 +3659,7 @@ def add_pivot(pv, st, tab, header, rows, hr, pivot_ref, wb):
         blank = len(real) < len(vals)
         text = not real or not all(isinstance(v, int) and not isinstance(v, bool) for v in real)
         if text:
-            items = sorted({str(v) for v in real}, key=lambda v: (v == OUTSIDE, natural_key(v)))
+            items = sorted({str(v) for v in real}, key=lambda v: (v == tr("outside"), natural_key(v)))
             si = SharedItems(_fields=[Text(v=v) for v in items] + ([Missing()] if blank else []),
                              containsBlank=blank or None)
         else:
@@ -3239,12 +3708,13 @@ def add_pivot(pv, st, tab, header, rows, hr, pivot_ref, wb):
                    firstDataCol=1)
     fmt = area_format(tab.unit)
     fmt_id = 164 + wb._number_formats.index(fmt) if fmt in wb._number_formats else None
-    pt = TableDefinition(name="HarvestPivot", cacheId=1, dataCaption="Values", updatedVersion=6,
+    pt = TableDefinition(name="HarvestPivot", cacheId=1, dataCaption=tr("p_values"), updatedVersion=6,
                          minRefreshableVersion=3, createdVersion=6, useAutoFormatting=True, itemPrintTitles=True,
                          indent=0, outline=True, outlineData=True, multipleFieldFilters=False,
                          applyNumberFormats=False, applyBorderFormats=False, applyFontFormats=False,
                          applyPatternFormats=False, applyAlignmentFormats=False, applyWidthHeightFormats=True,
                          rowHeaderCaption=" / ".join(str(t) for t in tab.levels_titles),
+                         grandTotalCaption=tr("p_grand"),
                          location=loc, pivotFields=pfields,
                          rowFields=[RowColField(x=j) for j in range(nl)], rowItems=row_items,
                          colFields=[RowColField(x=-2)] if nv > 1 else [], colItems=col_items,
@@ -3292,14 +3762,20 @@ def dashboard_results(tab, titles, unit, area_crs, report_info, previous_name, c
     inside = sorted((x for x in g1 if x[0] != OUTSIDE_KEY and x[1]["total"] > 0),       # units with crop only
                     key=lambda x: (-x[1]["remaining"], -x[1]["total"]))
     by1 = [row(str(shown(g[0])), [n]) for g, n in inside[:20]]
+    kinds = ["unit"] * len(by1)                 # what each row of by_level1 is: unit, others or outside
     if len(inside) > 20:
-        by1.append(row(f"Others ({len(inside) - 20})", [n for _, n in inside[20:]]))
-    by1 += [row(OUTSIDE, [n]) for g, n in g1 if g == OUTSIDE_KEY]
-    top2 = []
+        by1.append(row(tr("others", n=len(inside) - 20), [n for _, n in inside[20:]]))
+        kinds.append("others")
+    for g, n in g1:
+        if g == OUTSIDE_KEY:
+            by1.append(row(tr("outside"), [n]))
+            kinds.append("outside")
+    top2, top2_names = [], []
     if tab.nl >= 2:
         g2 = [(g, n) for g, n in tab.grouped(2) if g != OUTSIDE_KEY and n["remaining"] > 0]
         g2.sort(key=lambda x: -x[1]["remaining"])
         top2 = [(f"{shown(g[1])} ({shown(g[0])})", n["remaining"]) for g, n in g2[:10]]
+        top2_names = [(shown(g[0]), shown(g[1])) for g, n in g2[:10]]
     finest = [(n["harvested"], n["total"]) for g, n in tab.grouped(tab.nl) if g != OUTSIDE_KEY]
     if cut:
         per = {}
@@ -3315,8 +3791,10 @@ def dashboard_results(tab, titles, unit, area_crs, report_info, previous_name, c
     last = tab.dates[-1]
     others = {c: tot["other"][(c, last)] for c in tab.other[last]}
     return {"other": sum(others.values()),
-            "other_codes": [code_label(c, tab.labels) or c for c, v in others.items() if v > 0],
-            "unit": {"text": unit.text, "header": unit.header, "decimals": unit.decimals, "format": area_format(unit)},
+            "other_codes": [class_name(code_label(c, tab.labels)) or c for c, v in others.items() if v > 0],
+            "unit": {"text": unit_text(unit), "header": unit.header, "decimals": _VIEW["dec"],
+                     "format": area_format(unit), "shown": _VIEW["dec"]},
+            "by_level1_kinds": kinds, "top_level2_names": top2_names, "totals_at": totals_at,
             "level_titles": list(titles), "dates": [dmy(d) for d in tab.dates],
             "total": tot["total"], "harvested": tot["harvested"], "remaining": tot["remaining"],
             "period": list(tot["period"]), "days": days, "pace": pace, "cum_harvested": list(tot["cum"]),
@@ -3337,77 +3815,130 @@ def forecast(res):
     return need, dmy((dt.date(y, m, d) + dt.timedelta(days=need)).isoformat())
 
 
+def level1_kinds(res):
+    """What each row of res['by_level1'] is: 'unit', 'others' or 'outside'."""
+    return res.get("by_level1_kinds") or [
+        "outside" if r[0] == tr("outside") else "others" if r[0].startswith(tr("others_prefix")) else "unit"
+        for r in res["by_level1"]]
+
+
 def key_findings(res):
     """A few plain sentences that say what the numbers mean (drawn on the Dashboard under the tiles)."""
     u = res["unit"]["text"]
     dec = res["unit"]["decimals"]
+    shown_dec = res["unit"].get("shown", dec)
     T, H, R = res["total"], res["harvested"], res["remaining"]
     dates, nd = res["dates"], len(res["dates"])
     lvl1 = res["level_titles"][0]
 
     def ar(v):
-        return f"{v:,.{dec}f}"
+        v = 0.0 if abs(v) < 0.5 * 10 ** -shown_dec else v          # never '-0.00'
+        return f"{v:,.{shown_dec}f}"
 
     def pc1(x):
         return f"{x * 100:.1f} %"
 
     def names(items):
         items = [str(x) if len(str(x)) <= 28 else str(x)[:26] + ".." for x in items]
-        return items[0] if len(items) == 1 else ", ".join(items[:-1]) + " and " + items[-1]
+        return items[0] if len(items) == 1 else ", ".join(items[:-1]) + tr("and") + items[-1]
     out = []
     if T <= 0:
-        return ["The report holds no crop inside the boundary."]
+        return [tr("k_no_crop")]
     if R < 0.5 * 10 ** -dec:
-        out.append(f"Harvest is complete: all {ar(T)} {u} of the crop are harvested on {dates[-1]}.")
+        out.append(tr("k_complete", T=ar(T), u=u, d=dates[-1]))
     else:
-        out.append(f"{pc1(H / T)} of the crop is harvested ({ar(H)} of {ar(T)} {u}); {ar(R)} {u} remain "
-                   f"on {dates[-1]}.")
+        out.append(tr("k_progress", p=pc1(H / T), H=ar(H), T=ar(T), R=ar(R), u=u, d=dates[-1]))
     if nd >= 2 and res["pace"][-1] is not None:
         p, n = res["pace"][-1], res["days"][-1]
-        text = (f"Latest period ({dates[-2]} to {dates[-1]}, {pc.plural(n, 'day')}): {ar(res['period'][-1])} {u} "
-                f"harvested, {p:,.1f} {u} per day")
+        text = tr("k_latest", d0=dates[-2], d1=dates[-1], days=n_days(n), v=ar(res["period"][-1]), u=u,
+                  pace=f"{p:,.1f}")
         prev = res["pace"][-2] if nd >= 3 else None
         if prev and prev > 0:
             chg = p / prev - 1
-            text += (f", about the same pace as the period before ({prev:,.1f})" if abs(chg) < 0.02 else
-                     f", {abs(chg) * 100:.0f} % {'faster' if chg > 0 else 'slower'} than the period before "
-                     f"({prev:,.1f})")
-        out.append(text + ".")
+            text += (tr("k_same", prev=f"{prev:,.1f}") if abs(chg) < 0.02 else
+                     tr("k_faster" if chg > 0 else "k_slower", x=f"{abs(chg) * 100:.0f}", prev=f"{prev:,.1f}"))
+        out.append(text + tr("k_end"))
         fc = forecast(res)
         if fc:
-            out.append(f"At the pace of the latest period the remaining crop would be harvested in about "
-                       f"{pc.plural(fc[0], 'day')}, around {fc[1]} (an estimate, not a plan).")
+            out.append(tr("k_forecast", days=n_days(fc[0]), d=fc[1]))
         elif R >= 0.5 * 10 ** -dec:
-            out.append("No harvest was measured in the latest period, so no finish date can be estimated.")
-    units = [r for r in res["by_level1"] if r[0] != OUTSIDE and not r[0].startswith("Others (") and r[3] > 0]
+            out.append(tr("k_stopped"))
+    kinds = level1_kinds(res)
+    units = [r for r, k in zip(res["by_level1"], kinds) if k == "unit" and r[3] > 0]
     if len(units) >= 2 and R > 0:
         top = units[:min(3, len(units) - 1)]                       # by_level1 is sorted by remaining crop
         share = sum(r[2] for r in top) / R
-        out.append(f"Where the work is left: {names([r[0] for r in top])} "
-                   f"hold{'s' if len(top) == 1 else ''} {share * 100:.0f} % of the remaining crop "
-                   f"({ar(sum(r[2] for r in top))} {u}).")
+        out.append(tr("k_where", names=names([r[0] for r in top]), hold="holds" if len(top) == 1 else "hold",
+                      s=f"{share * 100:.0f}", v=ar(sum(r[2] for r in top)), u=u))
         big = [r for r in units if r[3] >= 0.01 * T]
         if len(big) >= 2:
             best = max(big, key=lambda r: r[1] / r[3])
             worst = min(big, key=lambda r: r[1] / r[3])
             if best[0] != worst[0]:
-                out.append(f"Most advanced {lvl1}: {names([best[0]])} ({pc1(best[1] / best[3])} harvested). "
-                           f"Least advanced: {names([worst[0]])} ({pc1(worst[1] / worst[3])}).")
+                out.append(tr("k_best", t1=lvl1, a=names([best[0]]), pa=pc1(best[1] / best[3]), b=names([worst[0]]),
+                              pb=pc1(worst[1] / worst[3])))
     if len(res["level_titles"]) >= 2 and res["finest"]:
         shares = [h / t for h, t in res["finest"]]
         done = sum(x >= 0.95 for x in shares)
         low = sum(x < 0.5 for x in shares)
-        out.append(f"Of the {len(shares)} {res['level_titles'][-1]} units with crop, {done} "
-                   f"{'is' if done == 1 else 'are'} at least 95 % harvested and {low} "
-                   f"{'is' if low == 1 else 'are'} below 50 %.")
+        out.append(tr("k_finest", n=len(shares), t=res["level_titles"][-1], done=done,
+                      v1="is" if done == 1 else "are", low=low, v2="is" if low == 1 else "are"))
     if res["other"] > 0:
-        out.append(f"The remaining crop includes {ar(res['other'])} {u} of class {', '.join(res['other_codes'][:3])} "
-                   f"(counted as not harvested).")
+        out.append(tr("k_other", v=ar(res["other"]), u=u, codes=", ".join(res["other_codes"][:3])))
     neg = sum(1 for v in res["period"] if round(v, dec) < 0)
     if neg:
-        out.append(f"Check: the harvested area went down in {pc.plural(neg, 'period')} (red cells on 'Stats'); "
-                   f"harvested crop cannot come back.")
+        out.append(tr("k_negative", n=tr("period" if neg == 1 else "periods", n=f"{neg:,}"),
+                      st=sheet_name("sheet_stats")))
     return out
+
+
+def excel_text(v):
+    """A cell value as Excel's EXACT sees it, for the values the tool writes: text as it is, a whole number below
+    1e15 as its digits; None for anything else (a fraction or a long number: Excel turns it into text its own way)."""
+    if isinstance(v, str):
+        return v
+    if isinstance(v, (int, float)) and not isinstance(v, bool) and float(v).is_integer() and abs(v) < 1e15:
+        return str(int(v))
+    return None
+
+
+def exact_safe(tab):
+    """True when the units of the first two levels can be found in 'Stats' by their shown names with EXACT: every
+    name is text or a whole number below 1e15, and two different units never show the same text (e.g. 'Zone A' and
+    'Zone A ', a missing value and a unit named '(no value)', a unit named like the outside row, 1 and '1'). Else
+    the chart numbers are written as plain values."""
+    if not tab.keys:
+        return False
+    labels = {t for k in ("outside", "no_value") for t in TEXTS[k]}       # in either language
+    for n in range(1, min(2, tab.nl) + 1):
+        seen = {}
+        for g, _ in tab.grouped(n):
+            cells = tab.level_cells(g, n)
+            if g == OUTSIDE_KEY:
+                cells = cells[:1]
+            elif any(isinstance(v, str) and clean_text(v) in labels for v in g[:n]):
+                return False
+            texts = tuple(excel_text(v) for v in cells)
+            if any(t is None for t in texts):
+                return False
+            if seen.setdefault(texts, g) != g:
+                return False
+    return True
+
+
+def stats_refs(res):
+    """Absolute references to the columns of the Stats table (rows r0..r1, without the Totals row), from
+    res['link'] (written by build_workbook); None without it (then the chart numbers are plain values)."""
+    lk = res.get("link")
+    if not lk or lk["r1"] < lk["r0"]:
+        return None
+    sh = quote_sheet(lk["sheet"])
+
+    def col(c):
+        L = get_column_letter(c)
+        return f"{sh}!${L}${lk['r0']}:${L}${lk['r1']}"
+    return {"level": [col(c) for c in range(1, lk["nl"] + 1)], "T": col(lk["total"]), "H": col(lk["harvested"]),
+            "R": col(lk["remaining"]), "P": [col(c) for c in lk["periods"]], "exact": lk["ok"]}
 
 
 def write_chart_data(cd, res):
@@ -3418,56 +3949,102 @@ def write_chart_data(cd, res):
       block "a"  level-1 title | Harvested | Remaining | Total crop | Harvested % | Share of the remaining crop
                  one row per entry of res['by_level1'] (most remaining crop first)
       block "b"  Report date | Harvested so far % | Harvested in the period | Harvested so far | Days in the
-                 period | Harvested per day; one row per date (the last two are empty for the first report)
-      block "e"  (2+ levels only) 'level-2 (level-1)' | Remaining: res['top_level2']
+                 period | Harvested per day | Total crop on the date; one row per date (days and per day are empty
+                 for the first report)
+      block "e"  (2+ levels only) 'level-2 (level-1)' | Remaining | level-1 | level-2: res['top_level2']
+    With res['link'] the numbers are formulas on the Stats table (sums of its columns; a unit's numbers are the sum
+    of its rows, found by EXACT name, so sorting the table changes nothing); the % are formulas on this sheet.
     Returns {"a": (first, last), "b": ..., "e": ... or None}."""
     af = res["unit"]["format"]
-    put(cd, 1, 1, f"Numbers behind the Dashboard charts (areas in {res['unit']['text']}). Written by the tool; "
-                  f"edit the Stats sheet, not this one.", font=font(10, italic=True, color=C_INK2))
+    ref = stats_refs(res)
+    st_name = (res.get("link") or {}).get("sheet") or sheet_name("sheet_stats")
+    put(cd, 1, 1, tr("cd_note", u=res["unit"]["text"], st=st_name), font=font(10, italic=True, color=C_INK2))
     blocks = {}
     r = 3
     lvl1 = res["level_titles"][0]
     R = res["remaining"]
-    put(cd, r, 1, f"Harvested and remaining by {lvl1}", font=font(10, True))
-    heads = [lvl1, "Harvested", "Remaining", "Total crop", "Harvested %", "Share of the remaining crop"]
+    put(cd, r, 1, tr("cd_by1", t1=lvl1), font=font(10, True))
+    heads = [lvl1, tr("harvested"), tr("remaining"), tr("total_crop"), tr("harvested_pct"), tr("share_remaining")]
     for j, h in enumerate(heads):
         put(cd, r + 1, 1 + j, h, font=font(10, True))
+    a0 = r + 2
+    n_a = len(res["by_level1"])
+    kinds = level1_kinds(res)
     for i, (name, h, rem, t) in enumerate(res["by_level1"]):
-        put(cd, r + 2 + i, 1, name, font=font(10), number_format="@")
-        for j, v in enumerate((h, rem, t)):
-            put(cd, r + 2 + i, 2 + j, v, font=font(10), number_format=af)
-        put(cd, r + 2 + i, 5, h / t if t > 0 else 0.0, font=font(10), number_format=PCT)
-        put(cd, r + 2 + i, 6, rem / R if R > 0 else 0.0, font=font(10), number_format=PCT)
-    blocks["a"] = (r + 2, r + 1 + len(res["by_level1"]))
+        row = a0 + i
+        put(cd, row, 1, name, font=font(10), number_format="@")
+        vals = [h, rem, t]
+        if ref is not None:
+            cols = [ref["H"], ref["R"], ref["T"]]
+            if kinds[i] == "others":                 # everything minus the other rows of the block
+                vals = [Fx(f"SUM({c})-SUM({L}{a0}:{L}{row - 1})"
+                           + (f"-SUM({L}{row + 1}:{L}{a0 + n_a - 1})" if i < n_a - 1 else ""), v)
+                        for c, L, v in zip(cols, "BCD", vals)]
+            elif ref["exact"]:
+                vals = [Fx(f"SUMPRODUCT(--EXACT({ref['level'][0]},$A{row}),{c})", v) for c, v in zip(cols, vals)]
+        for j, v in enumerate(vals):
+            put(cd, row, 2 + j, v, font=font(10), number_format=af)
+        hp = h / t if t > 0 else 0.0
+        sh = rem / R if R > 0 else 0.0
+        if ref is not None:
+            hp = Fx(f"IF(D{row}>0,B{row}/D{row},0)", hp)
+            sh = Fx(f"IF(SUM({ref['R']})>0,C{row}/SUM({ref['R']}),0)", sh)
+        put(cd, row, 5, hp, font=font(10), number_format=PCT)
+        put(cd, row, 6, sh, font=font(10), number_format=PCT)
+    blocks["a"] = (a0, a0 + n_a - 1)
     r = blocks["a"][1] + 2
     nd = len(res["dates"])
-    put(cd, r, 1, "Per report date", font=font(10, True))
-    heads = ["Report date", "Harvested so far %", "Harvested in the period", "Harvested so far",
-             "Days in the period", "Harvested per day"]
+    put(cd, r, 1, tr("cd_dates"), font=font(10, True))
+    heads = [tr("c_report_date"), tr("cd_so_far_pct"), tr("cd_in_period"), tr("cd_so_far"), tr("cd_days"),
+             tr("cd_per_day"), tr("cd_total_at")]
     for j, h in enumerate(heads):
         put(cd, r + 1, 1 + j, h, font=font(10, True))
+    tot_at = res.get("totals_at") or [None] * nd
     for i in range(nd):
-        put(cd, r + 2 + i, 1, res["dates"][i], font=font(10), number_format="@")
-        put(cd, r + 2 + i, 2, res["cum_pct"][i], font=font(10), number_format=PCT)
-        put(cd, r + 2 + i, 3, res["period"][i], font=font(10), number_format=af)
-        put(cd, r + 2 + i, 4, res["cum_harvested"][i], font=font(10), number_format=af)
+        row = r + 2 + i
+        period, cum, t_at, pct = res["period"][i], res["cum_harvested"][i], tot_at[i], res["cum_pct"][i]
+        if ref is not None:
+            period = Fx(f"SUM({ref['P'][i]})", period)
+            cum = Fx(f"C{row}" if i == 0 else f"D{row - 1}+C{row}", cum)
+            if i == nd - 1:
+                t_at = Fx(f"SUM({ref['T']})", t_at)
+            pct = Fx(f"IF(G{row}>0,D{row}/G{row},0)", pct)
+        put(cd, row, 1, res["dates"][i], font=font(10), number_format="@")
+        put(cd, row, 2, pct, font=font(10), number_format=PCT)
+        put(cd, row, 3, period, font=font(10), number_format=af)
+        put(cd, row, 4, cum, font=font(10), number_format=af)
+        if t_at is not None:
+            put(cd, row, 7, t_at, font=font(10), number_format=af)
         if res["days"][i]:
-            put(cd, r + 2 + i, 5, res["days"][i], font=font(10), number_format="0")
-            put(cd, r + 2 + i, 6, res["pace"][i], font=font(10), number_format="#,##0.0")
+            put(cd, row, 5, res["days"][i], font=font(10), number_format="0")
+            pace = res["pace"][i]
+            put(cd, row, 6, Fx(f"IF(E{row}>0,C{row}/E{row},\"\")", pace) if ref is not None else pace,
+                font=font(10), number_format="#,##0.0")
     blocks["b"] = (r + 2, r + 1 + nd)
     r = blocks["b"][1] + 2
     blocks["e"] = None
     if len(res["level_titles"]) >= 2 and res["top_level2"]:
         t2 = res["level_titles"][1]
-        put(cd, r, 1, f"Top {len(res['top_level2'])} {t2} by remaining crop", font=font(10, True))
-        put(cd, r + 1, 1, f"{t2} ({lvl1})", font=font(10, True))
-        put(cd, r + 1, 2, "Remaining", font=font(10, True))
+        put(cd, r, 1, tr("cd_top", n=len(res["top_level2"]), t2=t2), font=font(10, True))
+        put(cd, r + 1, 1, tr("cd_top_head", t2=t2, t1=lvl1), font=font(10, True))
+        put(cd, r + 1, 2, tr("remaining"), font=font(10, True))
+        names2 = res.get("top_level2_names") or []
+        use = ref is not None and ref["exact"] and len(names2) == len(res["top_level2"])
+        if use:
+            put(cd, r + 1, 3, lvl1, font=font(10, True))
+            put(cd, r + 1, 4, t2, font=font(10, True))
         for i, (label, v) in enumerate(res["top_level2"]):
-            put(cd, r + 2 + i, 1, label, font=font(10), number_format="@")
-            put(cd, r + 2 + i, 2, v, font=font(10), number_format=af)
+            row = r + 2 + i
+            put(cd, row, 1, label, font=font(10), number_format="@")
+            if use:
+                put(cd, row, 3, names2[i][0], font=font(10))
+                put(cd, row, 4, names2[i][1], font=font(10))
+                v = Fx(f"SUMPRODUCT(EXACT({ref['level'][0]},$C{row})*EXACT({ref['level'][1]},$D{row}),{ref['R']})",
+                       v)
+            put(cd, row, 2, v, font=font(10), number_format=af)
         blocks["e"] = (r + 2, r + 1 + len(res["top_level2"]))
     cd.column_dimensions["A"].width = 40
-    for col in "BCDEF":
+    for col in "BCDEFG":
         cd.column_dimensions[col].width = 24
     cd.sheet_view.showGridLines = False
     return blocks
@@ -3516,7 +4093,7 @@ def _x_title(ch, text):
     ch.x_axis.title = text
     ch.x_axis.title.overlay = False
     ch.x_axis.title.tx.rich.p[0].pPr = ParagraphProperties(defRPr=CharacterProperties(
-        latin=DFont(typeface=FONT), sz=900, b=False, solidFill=C_INK2))
+        **face(), sz=900, b=False, solidFill=C_INK2))
 
 
 def write_dashboard(dash, cd, res):
@@ -3549,10 +4126,10 @@ def write_dashboard(dash, cd, res):
         dash.row_dimensions[r].height = h
         for c in range(1, ncol + 1):
             dash.cell(row=r, column=c).fill = fill(C_HEAD)
-    put(dash, 2, 2, "Harvest monitoring dashboard", font=font(20, True, "FFFFFF"), fill=fill(C_HEAD),
+    put(dash, 2, 2, tr("d_title"), font=font(20, True, "FFFFFF"), fill=fill(C_HEAD),
         alignment=Alignment(vertical="center"))
-    span = (f"Report {nd} of the season ({dates[0]} to {last})" if nd > 1 else "First report of the season")
-    put(dash, 3, 2, f"Report date {last}   |   Areas in {utext}   |   {span}", font=font(10, color="DDE3D5"),
+    span = tr("d_span_n", n=nd, d0=dates[0], d1=last) if nd > 1 else tr("d_span_1")
+    put(dash, 3, 2, tr("d_band", d=last, u=utext, span=span), font=font(10, color="DDE3D5"),
         fill=fill(C_HEAD), alignment=Alignment(vertical="center"))
     dash.row_dimensions[5].height = 10
 
@@ -3561,30 +4138,37 @@ def write_dashboard(dash, cd, res):
     rp = R / T if T > 0 else 0.0
     fc = forecast(res)
     done = R < 0.5 * 10 ** -res["unit"]["decimals"]
-    tiles = [("TOTAL CROP AREA", T, af, utext, C_INK2),
-             ("HARVESTED SO FAR", H, af, f"{hp * 100:.1f} % of the crop", C_HARVEST),
-             ("REMAINING", R, af, f"{rp * 100:.1f} % of the crop", C_REMAIN)]
+    ref = stats_refs(res)
+    share_fmt = '0.0" "%"' + tr("t_of_crop").replace('"', "") + '"'      # 0.467 -> '46.7 % of the crop'
+    if ref is not None:                  # the tiles read the Stats table; B7 / D7 / F7 = crop / harvested / remaining
+        T, H, R = Fx(f"SUM({ref['T']})", T), Fx(f"SUM({ref['H']})", H), Fx(f"SUM({ref['R']})", R)
+        hp, rp = Fx("IF(B7>0,D7/B7,0)", hp), Fx("IF(B7>0,F7/B7,0)", rp)
+    tiles = [(tr("t_total"), T, af, utext, C_INK2),
+             (tr("t_harvested"), H, af, hp, C_HARVEST),
+             (tr("t_remaining"), R, af, rp, C_REMAIN)]
     if nd > 1 and res["pace"][-1] is not None:
-        tiles.append(("HARVEST PACE, LATEST PERIOD", res["pace"][-1], "#,##0.0",
-                      f"{utext} per day over {pc.plural(res['days'][-1], 'day')}", C_HARVEST))
+        pace = Fx(f"{quote_sheet(cd.title)}!F{blocks['b'][1]}", res["pace"][-1]) if ref is not None else res["pace"][-1]
+        tiles.append((tr("t_pace_latest"), pace, "#,##0.0", tr("t_per_day", u=utext, days=n_days(res["days"][-1])),
+                      C_HARVEST))
     else:
-        tiles.append(("HARVEST PACE", "-", "@", "known from the second report", C_INK2))
+        tiles.append((tr("t_pace"), "-", "@", tr("t_second"), C_INK2))
     if done:
-        tiles.append(("ESTIMATED FINISH", "Complete", "@", "nothing left to harvest", C_REMAIN))
+        tiles.append((tr("t_finish"), tr("t_complete"), "@", tr("t_nothing_left"), C_REMAIN))
     elif fc:
-        tiles.append(("ESTIMATED FINISH", fc[1], "@", f"about {pc.plural(fc[0], 'day')} at the latest pace",
-                      C_REMAIN))
+        tiles.append((tr("t_finish"), fc[1], "@", tr("t_about", days=n_days(fc[0])), C_REMAIN))
     else:
-        tiles.append(("ESTIMATED FINISH", "-", "@", "known from the second report" if nd < 2
-                      else "no harvest in the latest period", C_INK2))
+        tiles.append((tr("t_finish"), "-", "@", tr("t_second") if nd < 2 else tr("t_no_harvest"), C_INK2))
     for (label, val, fmt, sub, accent), c in zip(tiles, wide):      # shrink_to_fit: no text leaves its tile
         put(dash, 6, c, label, font=font(8, True, C_INK2), fill=fill(C_TILE),
             border=Border(top=Side(style="thick", color=accent)),
             alignment=Alignment(horizontal="left", vertical="center", shrink_to_fit=True))
         put(dash, 7, c, val, font=font(18, True, C_INK), fill=fill(C_TILE), number_format=fmt,
             alignment=Alignment(horizontal="left", vertical="center", shrink_to_fit=True))
-        put(dash, 8, c, sub, font=font(9, True, accent), fill=fill(C_TILE),
-            border=Border(bottom=THIN), alignment=Alignment(horizontal="left", vertical="center", shrink_to_fit=True))
+        sub_cell = put(dash, 8, c, sub, font=font(9, True, accent), fill=fill(C_TILE), border=Border(bottom=THIN),
+                       alignment=Alignment(horizontal="left", vertical="center", shrink_to_fit=True))
+        if not isinstance(sub, str):                  # a share of the crop: a number shown as '46.7 % of the crop'
+            sub_cell.number_format = share_fmt
+    T, H, R = plain(T), plain(H), plain(R)
     dash.row_dimensions[6].height = 20
     dash.row_dimensions[7].height = 32
     dash.row_dimensions[8].height = 20
@@ -3592,7 +4176,7 @@ def write_dashboard(dash, cd, res):
 
     # ---- key findings
     row = 10
-    put(dash, row, 2, "Key findings", font=font(12, True, C_INK))
+    put(dash, row, 2, tr("key_findings"), font=font(12, True, C_INK))
     for text in key_findings(res):
         row += 1
         put(dash, row, 2, "-  " + text, font=font(10, color=C_INK))
@@ -3602,7 +4186,7 @@ def write_dashboard(dash, cd, res):
     # ---- charts
     a0, a1 = blocks["a"]
     b0, b1 = blocks["b"]
-    if a1 > a0 and res["by_level1"][-1][0] == OUTSIDE and res["by_level1"][-1][3] < 0.001 * T:
+    if a1 > a0 and level1_kinds(res)[-1] == "outside" and res["by_level1"][-1][3] < 0.001 * T:
         a1 -= 1                 # a trace of crop outside the boundary: in the table below, not in the charts
     n1 = a1 - a0 + 1
     h_std = 310
@@ -3611,7 +4195,7 @@ def write_dashboard(dash, cd, res):
         ln = LineChart()
         ln.add_data(Reference(cd, min_col=2, min_row=b0 - 1, max_row=b1), titles_from_data=True)
         text_categories(ln, cat_ref(cd, b0, b1))
-        style_chart(ln, "How far is the harvest? Share of the crop harvested so far", "Report date", None)
+        style_chart(ln, tr("c_progress"), tr("c_report_date"), None)
         color_series(ln.series[0], C_HARVEST, line=True)
         ln.legend = None
         ln.y_axis.number_format = "0%"
@@ -3621,10 +4205,10 @@ def write_dashboard(dash, cd, res):
         if nd <= 12:
             ln.series[0].dLbls = data_labels("0.0%", "t", bold=True)
         charts.append((ln, h_std))
-        cc = _bar(cd, b0 + 1, b1, [6], f"Is it speeding up? {utext.capitalize()} harvested per day in each period",
-                  None, [C_HARVEST], horizontal=False)
+        cc = _bar(cd, b0 + 1, b1, [6], tr("c_pace", U=utext.capitalize(), u=utext), None, [C_HARVEST],
+                  horizontal=False)
         cc.series[0].tx = None                               # one series: the title says what it is
-        _x_title(cc, "Period ending on")
+        _x_title(cc, tr("c_period_end"))
         cc.y_axis.number_format = "#,##0"
         if nd <= 13:
             cc.series[0].dLbls = data_labels("#,##0.0", "outEnd", bold=True)
@@ -3634,13 +4218,11 @@ def write_dashboard(dash, cd, res):
         e0, e1 = blocks["e"]
         n_e = e1 - e0 + 1
         h_low = max(h_low, 110 + 26 * n_e)
-    ar = _bar(cd, a0, a1, [2, 3], f"Where is the crop left? Harvested and remaining by {lvl1} ({utext})", None,
-              [C_HARVEST, C_REMAIN], stacked=True)
+    ar = _bar(cd, a0, a1, [2, 3], tr("c_area", t1=lvl1, u=utext), None, [C_HARVEST, C_REMAIN], stacked=True)
     ar.y_axis.number_format = "#,##0"
     charts.append((ar, h_low))
     if blocks["e"]:
-        tb = _bar(cd, e0, e1, [2], f"Which {res['level_titles'][1]} hold the most remaining crop? ({utext})",
-                  None, [C_REMAIN])
+        tb = _bar(cd, e0, e1, [2], tr("c_top", t2=res["level_titles"][1], u=utext), None, [C_REMAIN])
         tb.y_axis.number_format = "#,##0"
         tb.series[0].dLbls = data_labels("#,##0", "outEnd", bold=True)
         charts.append((tb, h_low))
@@ -3655,14 +4237,14 @@ def write_dashboard(dash, cd, res):
             place(dash, ch, left_x + j * (cw + gap), row, cw if len(pair) == 2 else full, h, widths)
         row += h // 20 + 2
     if nd < 2:
-        put(dash, row, 2, "The progress line and the harvest pace appear from the second report on.",
+        put(dash, row, 2, tr("d_second"),
             font=font(9, italic=True, color=C_INK2))
         row += 2
 
     # ---- table per level-1 unit
-    put(dash, row, 2, f"Progress by {lvl1} (most remaining crop first)", font=font(12, True, C_INK))
+    put(dash, row, 2, tr("d_table", t1=lvl1), font=font(12, True, C_INK))
     row += 1
-    heads = [lvl1, f"Total crop ({utext})", f"Remaining ({utext})", "Harvested %", "Share of the remaining crop"]
+    heads = [lvl1, tr("d_total_crop", u=utext), tr("d_remaining", u=utext), tr("harvested_pct"), tr("share_remaining")]
     for c in range(2, 11):
         dash.cell(row=row, column=c).fill = fill(C_HEAD)
     for h, c in zip(heads, wide):
@@ -3670,7 +4252,7 @@ def write_dashboard(dash, cd, res):
             alignment=Alignment(horizontal="left" if c == 2 else "right", vertical="center", shrink_to_fit=True))
     dash.row_dimensions[row].height = 22
     first = row + 1
-    lines = [(n, t, h, rem) for n, h, rem, t in res["by_level1"]] + [("Totals", T, H, R)]
+    lines = [(n, t, h, rem) for n, h, rem, t in res["by_level1"]] + [(tr("totals"), T, H, R)]
     for i, (name, t, h, rem) in enumerate(lines):
         row += 1
         is_tot = i == len(lines) - 1
@@ -3681,11 +4263,19 @@ def write_dashboard(dash, cd, res):
             cell.border = edge
             if bg is not None:
                 cell.fill = bg
+        hp_, sh_ = h / t if t > 0 else 0.0, rem / R if R > 0 else 0.0
+        if ref is not None:                  # the rows read 'Chart data' (block a, same order); Totals read the tiles
+            cdr = quote_sheet(cd.title)
+            ar_ = a0 + i
+            t, rem, hp_, sh_ = ((Fx("B7", t), Fx("F7", rem), Fx("IF(B7>0,D7/B7,0)", hp_), Fx("IF(F7>0,F7/F7,0)", sh_))
+                                if is_tot else
+                                (Fx(f"{cdr}!D{ar_}", t), Fx(f"{cdr}!C{ar_}", rem), Fx(f"{cdr}!E{ar_}", hp_),
+                                 Fx(f"{cdr}!F{ar_}", sh_)))
         put(dash, row, 2, name, font=font(10, is_tot))
         put(dash, row, 4, t, font=font(10, is_tot), number_format=af)
         put(dash, row, 6, rem, font=font(10, is_tot), number_format=af)
-        put(dash, row, 8, h / t if t > 0 else 0.0, font=font(10, True), number_format=PCT)
-        put(dash, row, 10, rem / R if R > 0 else 0.0, font=font(10, True), number_format=PCT)
+        put(dash, row, 8, hp_, font=font(10, True), number_format=PCT)
+        put(dash, row, 10, sh_, font=font(10, True), number_format=PCT)
     dash.conditional_formatting.add(
         f"H{first}:H{row}", DataBarRule(start_type="num", start_value=0, end_type="num", end_value=1,
                                         color=C_HARVEST, showValue=True))
@@ -3696,12 +4286,11 @@ def write_dashboard(dash, cd, res):
     row += 2
 
     # ---- notes
-    notes = [f"Report: {res['report']}   |   Boundary: {res['boundary']}"
-             + (f"   |   Previous workbook: {res['previous']}" if res["previous"] else ""),
-             f"Projection for areas: {res['projection']}   |   Levels: " + " > ".join(res["level_titles"]),
-             "Remaining = every class that is not harvested. Pace = area harvested in a period / its days. The "
-             "finish date assumes the pace of the latest period.",
-             "The charts read their numbers from the hidden sheet 'Chart data'; the full table is on 'Stats'."]
+    notes = [tr("n_files", r=res["report"], b=res["boundary"])
+             + (tr("n_previous", p=res["previous"]) if res["previous"] else ""),
+             tr("n_projection", p=res["projection"], l=" > ".join(str(t) for t in res["level_titles"])),
+             tr("n_rules"),
+             tr("n_sheets", cd=cd.title, st=(res.get("link") or {}).get("sheet") or sheet_name("sheet_stats"))]
     for text in notes:
         put(dash, row, 2, text, font=font(9, italic=True, color=C_INK2))
         row += 1
@@ -3722,6 +4311,7 @@ def workbook_from_saved(src, pivot=True):
     labels = merge_labels(meta.get("labels"), read_lab)
     tab = Table3(values, meta["reports"], meta["levels"], labels, unit)
     tab.levels_titles = [lv["title"] for lv in meta["levels"]]
+    tab.shown_dec = default_decimals(unit) if meta.get("decimals") is None else int(meta["decimals"])
     last = max(meta["reports"], key=lambda r: r["date"])
     info = {"report": (last.get("file") or {}).get("name", "?"), "boundary": (meta.get("boundary") or {}).get("name", "?")}
     meta = dict(meta)
@@ -3747,13 +4337,76 @@ def excel_lock(out):
     return None
 
 
+_FORMULA_CELL = re.compile(rb'<c r="([A-Z]{1,3}[0-9]{1,7})"([^>]*)><f>([^<]*)</f><v\s*(?:/>|></v>)</c>')
+
+
+def _sheet_paths(z):
+    """{sheet name: path of its XML part} of a saved workbook."""
+    import xml.etree.ElementTree as ET
+    ns = {"m": "http://schemas.openxmlformats.org/spreadsheetml/2006/main",
+          "r": "http://schemas.openxmlformats.org/officeDocument/2006/relationships",
+          "p": "http://schemas.openxmlformats.org/package/2006/relationships"}
+    rels = {x.get("Id"): x.get("Target") for x in ET.fromstring(z.read("xl/_rels/workbook.xml.rels"))
+            .findall("p:Relationship", ns)}
+    out = {}
+    for s in ET.fromstring(z.read("xl/workbook.xml")).find("m:sheets", ns).findall("m:sheet", ns):
+        t = rels.get(s.get(f"{{{ns['r']}}}id"), "")
+        out[s.get("name")] = t.lstrip("/") if t.startswith("/") else "xl/" + t
+    return out
+
+
+def fill_cached(path, cache):
+    """Write the value of every formula cell as its cached result into the saved file `path` (openpyxl saves
+    formulas without one). Excel still recalculates on opening (fullCalcOnLoad); programs that show the saved
+    results (viewers, previews, openpyxl with data_only=True) show the numbers too. cache = {sheet: {cell: value}};
+    a number is saved as a number, a text (the empty text of a % without crop) as a text result."""
+    if not cache:
+        return
+    tmp = Path(str(path) + ".cache")
+    try:
+        _fill_cached(path, cache, tmp)
+    finally:
+        if tmp.exists():
+            tmp.unlink()
+
+
+def _fill_cached(path, cache, tmp):
+    with zipfile.ZipFile(path) as zin:
+        paths = _sheet_paths(zin)
+        parts = {paths[s]: vals for s, vals in cache.items() if s in paths and vals}
+        with zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED) as zout:
+            for item in zin.infolist():
+                data = zin.read(item.filename)
+                vals = parts.get(item.filename)
+                if vals:
+                    def one(m, vals=vals):
+                        v = vals.get(m.group(1).decode("ascii"))
+                        if v is None:
+                            return m.group(0)
+                        attrs = re.sub(rb'\st="[^"]*"', b"", m.group(2))
+                        if isinstance(v, str):
+                            text = v.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+                            return (b'<c r="' + m.group(1) + b'"' + attrs + b' t="str"><f>' + m.group(3) + b"</f><v>"
+                                    + text.encode("utf-8") + b"</v></c>")
+                        if isinstance(v, float) and not math.isfinite(v):
+                            return m.group(0)
+                        num = repr(float(v)) if isinstance(v, float) else str(int(v))
+                        return (b'<c r="' + m.group(1) + b'"' + attrs + b"><f>" + m.group(3) + b"</f><v>"
+                                + num.encode("ascii") + b"</v></c>")
+                    data = _FORMULA_CELL.sub(one, data)
+                zout.writestr(item, data)
+    os.replace(tmp, path)
+
+
 def save_atomic(wb, out):
     """Save under a temporary name in the same folder, then replace the target. If the target cannot be
-    replaced (open in Excel), the new file is kept under another name and that name is returned with a note."""
+    replaced (open in Excel), the new file is kept under another name and that name is returned with a note.
+    Formula cells get their values as cached results (fill_cached)."""
     out = Path(out)
     tmp = out.with_name(f".{out.stem}.tmp{os.getpid()}.xlsx")
     try:
         wb.save(str(tmp))
+        fill_cached(tmp, getattr(wb, "_cached_values", None))
         with zipfile.ZipFile(tmp) as z:                  # the saved file is a complete package
             bad = z.testzip()
             if bad:
@@ -4010,7 +4663,8 @@ def survey_levels(path, field_id=None, previous=None, notes=None):
 def run(boundary, levels, report, date, out, previous=None, utm=None, unit=None, class_field=None,
         allow_non_utm=False, pivot=True, boundary_layer=None, report_layer=None, workers=None,
         class_names=None, code_map=None, report_kind="auto", confirm_kind=None, empty_units=None,
-        confirm_empty=None, level_titles=None, fields=None, fields_layer=None, field_id=None, field_columns=None):
+        confirm_empty=None, level_titles=None, fields=None, fields_layer=None, field_id=None, field_columns=None,
+        language=None, decimals=None):
     """boundary = one layer, or several files (one per level), a folder, or one file of stacked layers (a list of
     paths, or a text with several paths); levels = [{'field': name, 'title': title}] from the largest unit
     inwards (with several boundary files it may be empty: found automatically; see plan_boundary);
@@ -4019,7 +4673,13 @@ def run(boundary, levels, report, date, out, previous=None, utm=None, unit=None,
     facts) -> kind lets question mode ask the user; level_titles = column titles of levels found automatically.
     fields = the field survey layer for the sheet 'Field data' (optional; a later report of a season that has the
     sheet goes on with the layer stored in the previous workbook); field_id = its id column (default: found, see
-    pick_field_id); field_columns = the columns carried into the sheet (default: default_field_columns)."""
+    pick_field_id); field_columns = the columns carried into the sheet (default: default_field_columns).
+    language = 'en' or 'th' (the texts of the workbook) and decimals = decimals shown for areas; None = as in the
+    previous workbook, else English and AREA_DECIMALS."""
+    if language is not None and language_code(language) is None:
+        raise UserError(f"language must be one of: {', '.join(LANGUAGES)} (English or Thai); got {language!r}")
+    language = language_code(language)
+    decimals = check_decimals(decimals) if decimals is not None else None
     if empty_units not in (None, "keep", "drop"):
         raise UserError("empty units must be keep or drop")
     if report_kind not in ("auto",) + KINDS:
@@ -4146,6 +4806,17 @@ def run(boundary, levels, report, date, out, previous=None, utm=None, unit=None,
                             f"; this run asks for: {code_map_text(code_map)}. The classes must mean the same for "
                             f"the whole season.")
         code_map = prev_map
+        old_lang = language_code(prev_meta.get("language"), "en")
+        if language is not None and language != old_lang:
+            n = (f"the previous workbook is in {LANGUAGES[old_lang]}; this workbook is written in "
+                 f"{LANGUAGES[language]} (every sheet is written again, so all of it is in {LANGUAGES[language]}; "
+                 f"names from your data and column titles you typed stay as they are). The next report keeps "
+                 f"{LANGUAGES[language]} unless you choose again.")
+            print(f"NOTE: {n}")
+            notes.append(n)
+        language = language or old_lang
+        if decimals is None and prev_meta.get("decimals") is not None:
+            decimals = check_decimals(prev_meta["decimals"])
         labels = merge_labels(prev_meta.get("labels"), read_lab)
         for (c, d), text in sorted(read_lab.items()):
             old = {(x["code"], x["date"]): x["text"] for x in prev_meta.get("labels") or []}
@@ -4153,6 +4824,9 @@ def run(boundary, levels, report, date, out, previous=None, utm=None, unit=None,
                 n = f"your column title '{text}' for code {c} on {dmy(d)} is kept."
                 print(f"NOTE: {n}")
                 notes.append(n)
+
+    language = language or "en"
+    decimals = default_decimals(unit) if decimals is None else decimals
 
     if class_names:
         present = set(other_codes(report, class_field, code_map))
@@ -4175,7 +4849,8 @@ def run(boundary, levels, report, date, out, previous=None, utm=None, unit=None,
             "previous": str(previous) if previous else None, "utm": crs_text(area_crs), "unit": unit.key,
             "levels": levels, "class_field": class_field, "pivot": bool(pivot),
             "boundary_layer": pc.layer_kw(boundary).get("layer"), "report_layer": pc.layer_kw(report).get("layer"),
-            "allow_non_utm": bool(allow_non_utm), "started": time.strftime("%Y-%m-%d %H:%M:%S"),
+            "allow_non_utm": bool(allow_non_utm), "language": language, "decimals": decimals,
+            "started": time.strftime("%Y-%m-%d %H:%M:%S"),
             "status": "running", "pid": os.getpid()}
     if fmeta:
         info.update(fields=fmeta["path"], fields_layer=fmeta["layer"], field_id=fmeta["id"],
@@ -4184,7 +4859,7 @@ def run(boundary, levels, report, date, out, previous=None, utm=None, unit=None,
     try:
         res = _run(boundary, levels, report, date, out, previous, area_crs, unit, class_field, pivot, workers,
                    prev_meta, prev_values, labels, notes, warns, assume, t0, code_map, report_kind, confirm_kind,
-                   empty_units, confirm_empty, sources, fl, fmeta, cut)
+                   empty_units, confirm_empty, sources, fl, fmeta, cut, language, decimals)
     except KeyboardInterrupt:
         save_last_run(dict(info, status="interrupted"))
         raise
@@ -4197,7 +4872,8 @@ def run(boundary, levels, report, date, out, previous=None, utm=None, unit=None,
 
 def _run(boundary, levels, report, date, out, previous, area_crs, unit, class_field, pivot, workers,
          prev_meta, prev_values, labels, notes, warns, assume, t0, code_map=None, report_kind="auto",
-         confirm_kind=None, empty_units=None, confirm_empty=None, sources=None, fl=None, fmeta=None, cut=False):
+         confirm_kind=None, empty_units=None, confirm_empty=None, sources=None, fl=None, fmeta=None, cut=False,
+         language="en", decimals=AREA_DECIMALS):
     fields = [lv["field"] for lv in levels]
     code_map = dict(code_map or {})
     if code_map:
@@ -4357,9 +5033,11 @@ def _run(boundary, levels, report, date, out, previous, area_crs, unit, class_fi
     if empty_units == "drop":
         tab = Table3(values, reports, levels, labels, unit, rep["all_keys"], keep_empty=False)
     tab.levels_titles = [lv["title"] for lv in levels]
+    tab.shown_dec = decimals                 # numbers as the workbook shows and computes them (Table3.numbers)
     fs = None
     if fl is not None:
         fs = field_history(fl, fmeta, rep, prev_meta, reports, date, kind, labels, levels, unit, warns, notes)
+        fs["tab"].shown_dec = decimals
     outside_now = sum(values.get(OUTSIDE_KEY, {}).get(date, {}).values())    # with what was carried over
     if tab.outside:
         n = (f"{pc.area_text(outside_now, unit)} {unit.text} of crop lie outside every boundary polygon in this "
@@ -4372,7 +5050,7 @@ def _run(boundary, levels, report, date, out, previous, area_crs, unit, class_fi
     for k in tab.keys:
         nums = tab.numbers(k)
         for i, d in enumerate(tab.dates):
-            if round(nums["period"][i], unit.decimals) < 0:
+            if round(nums["period"][i], decimals) < 0:
                 neg.append((k, d, nums["period"][i]))
     if neg:
         items = [f"{key_name(k, levels)} on {dmy(d)}: {pc.area_text(v, unit)}" for k, d, v in neg[:10]]
@@ -4385,7 +5063,8 @@ def _run(boundary, levels, report, date, out, previous, area_crs, unit, class_fi
     meta = {"tool": TOOL, "format_version": FORMAT_VERSION, "unit": unit.key, "crs": crs_text(area_crs),
             "levels": levels, "boundary": file_sig(boundary), "reports": reports,
             "labels": [{"code": c, "date": d, "text": t} for (c, d), t in sorted(labels.items())],
-            "code_map": code_map, "empty_units": empty_units, "written": time.strftime("%Y-%m-%d %H:%M:%S")}
+            "code_map": code_map, "empty_units": empty_units, "written": time.strftime("%Y-%m-%d %H:%M:%S"),
+            "language": language, "decimals": decimals}
     if sources:
         meta["boundary_sources"] = sources              # the files the joined boundary was made from
     if cut or (prev_meta or {}).get("cut_levels"):
@@ -4492,10 +5171,7 @@ def field_history(fl, fmeta, rep, prev_meta, reports, date, kind, labels, levels
     late = None
     if prev_meta and fprev is None:
         n_before = len([r for r in reports if r["date"] < date])
-        late = (f"The previous workbook had no field data, so this sheet starts with the report of {dmy(date)}: the "
-                f"per-field values of the {pc.plural(n_before, 'report')} before it are not known. The harvest start "
-                f"and completion dates are found from {dmy(date)} on, and the first 'Crop Harvested' column holds all "
-                f"the harvest up to {dmy(date)}.")
+        late = {"date": date, "n": n_before}           # a note line of the sheet (write_field_sheet)
         extra = ""
         if kind == "incremental":
             raise UserError(
@@ -4962,6 +5638,17 @@ def offer_survey(path, layer):
             "fset": {"fields": Path(path), "fields_layer": layer, "field_id": id_cols, "field_columns": columns}}
 
 
+def ask_language(label, default=None):
+    """'N) Language of the workbook' (English or Thai); returns 'en' or 'th'."""
+    default = language_code(default, "en")
+    print(f"{label} Language of the workbook: 1) English   2) Thai")
+
+    def check(a):
+        c = language_code(a)
+        return (c, None) if c else (None, "Type 1 (English) or 2 (Thai).")
+    return pc.ask_text("   Choose a number or type the name", "1" if default == "en" else "2", check)
+
+
 def interactive(defaults):
     print("Harvest statistics workbook - answer the questions, Enter keeps the [default].\n")
     exts = pc.VECTOR_EXTS
@@ -5141,6 +5828,8 @@ def interactive(defaults):
         out = ask_out(Path(defaults["out_edit"]).parent, Path(defaults["out_edit"]).stem, previous)
     else:
         out = ask_out(report.parent, report.stem + "_stats", previous)
+    language = ask_language("8)", defaults.get("language") if edit else
+                            ((prev_meta or {}).get("language") or defaults.get("language")))
     print("\nYour answers:")
     bl = f" (layer {b_layer})" if b_layer and pc.layer_kw(b_paths[0] if plan is not None else boundary) else ""
     rl = f" (layer {r_layer})" if pc.layer_kw(report) else ""
@@ -5166,6 +5855,7 @@ def interactive(defaults):
     print(f"  projection  : {utm.name} (EPSG:{utm.to_epsg()})")
     print(f"  unit        : {unit.text}")
     print(f"  output      : {out}")
+    print(f"  language    : {LANGUAGES[language]}")
     choice = pc.ask_start()
     if choice == "cancel":
         print("Cancelled.")
@@ -5174,13 +5864,13 @@ def interactive(defaults):
         raise pc.EditAnswers(dict(edit=True, boundary=paths_text(boundary), report=str(report), levels=levels,
                                   utm=crs_text(utm), unit=unit.key, class_field=class_field, date=date,
                                   previous=str(previous) if previous else None, class_names=class_names,
-                                  out_edit=str(out), code_map=code_map,
+                                  out_edit=str(out), code_map=code_map, language=language,
                                   fields=str(fset["fields"]) if fset["fields"] else "",
                                   fields_layer=fset["fields_layer"],
                                   field_id=fset["field_id"], field_columns=fset["field_columns"]))
     return dict(boundary=boundary, levels=levels, report=report, date=date, out=out, previous=previous, utm=utm,
                 unit=unit, class_field=class_field, allow_non_utm=allow, boundary_layer=b_layer, report_layer=r_layer,
-                class_names=class_names, code_map=code_map, **fset)
+                class_names=class_names, code_map=code_map, language=language, **fset)
 
 
 def _fields_check(a):
@@ -5410,6 +6100,7 @@ def next_report(last):
     print(f"  levels      : {lv_text}")
     print(f"  projection  : {pc.crs_label(crs)}")
     print(f"  unit        : {unit.text}")
+    print(f"  language    : {LANGUAGES[language_code(meta.get('language'), 'en')]}")
     pf = meta.get("fields")
     if pf:
         print(f"  fields      : {pf.get('path')} (id column{'s' if len(id_list(pf.get('id'))) > 1 else ''} "
@@ -5469,12 +6160,14 @@ def next_report(last):
             out = ask_out(Path(given["out"]).parent, Path(given["out"]).stem, prev, label="3) Output folder")
         else:
             out = ask_out(report.parent, report.stem + "_stats", prev, label="3) Output folder")
+        language = ask_language("4)", given.get("language") or meta.get("language"))
         print("\nYour answers:")
         print(f"  report      : {report}\n  class field : {class_field}\n  report date : {dmy(date)}")
         for c, name in class_names.items():
             print(f"  class {c:<6}: " + (f"named '{name}'" if name != c else "keeps its code as the name"))
         print(f"  previous    : {prev}")
         print(f"  output      : {out}")
+        print(f"  language    : {LANGUAGES[language]}")
         print(f"  from the previous workbook: boundary {boundary.name}, levels {lv_text}, {unit.text}, "
               f"{pc.crs_label(crs)}" + (f", field survey {Path(fset['fields']).name}" if fset else ""))
         choice = pc.ask_start()
@@ -5483,11 +6176,11 @@ def next_report(last):
             return {}
         if choice == "start":
             break
-        given = dict(report=str(report), date=date, class_names=class_names, out=str(out))
+        given = dict(report=str(report), date=date, class_names=class_names, out=str(out), language=language)
         print(pc.EDIT_NOTE)
     return dict(boundary=boundary, levels=levels, report=report, date=date, out=out, previous=prev, utm=crs,
                 unit=unit, class_field=class_field, allow_non_utm=True, boundary_layer=last.get("boundary_layer"),
-                report_layer=r_layer, class_names=class_names, **fset)
+                report_layer=r_layer, class_names=class_names, language=language, **fset)
 
 
 def describe_last(last):
@@ -5590,9 +6283,21 @@ def main(argv=None):
                     "found by the tool when it is clear)")
     ap.add_argument("--field-columns", default=None, help="columns of the field survey layer carried into the sheet, "
                     "comma separated (default: every column with values, without GIS leftovers)")
+    ap.add_argument("--language", default=None, help="language of the workbook: en (English) or th (Thai) (default: "
+                    "English; with --previous: the previous workbook's language)")
+    ap.add_argument("--decimals", default=None, help=f"decimals shown for every area in the workbook, 0 to "
+                    f"{MAX_DECIMALS} (default: {AREA_DECIMALS}; with --previous: as in the previous workbook). Only the "
+                    f"display: the cells hold the exact values")
     ap.add_argument("--workers", type=int, default=None, help="threads (default: all cores)")
     ap.add_argument("--ask", action="store_true", help="question-and-answer mode")
     a = ap.parse_args(argv)
+    if a.language is not None and language_code(a.language) is None:
+        ap.error(f"--language: use en (English) or th (Thai), not {a.language!r}")
+    if a.decimals is not None:
+        try:
+            check_decimals(a.decimals)
+        except UserError as e:
+            ap.error(f"--decimals: {e}")
     ask = a.ask or len(sys.argv if argv is None else argv) <= (1 if argv is None else 0)
     if ask:
         try:
@@ -5607,12 +6312,15 @@ def main(argv=None):
                 defaults = dict(boundary=b_def, report=pc._existing(last.get("report")),
                                 levels=last.get("levels"), utm=last.get("utm"), unit=last.get("unit"),
                                 out=last.get("out"), class_field=last.get("class_field"),
-                                prev_out=last.get("previous"), fields=pc._existing(last.get("fields")))
+                                prev_out=last.get("previous"), fields=pc._existing(last.get("fields")),
+                                language=last.get("language"))
             if ans is None:
                 ans = pc.ask_all(interactive, defaults)
             if ans:
+                if a.language is not None:
+                    ans["language"] = a.language
                 run(**ans, pivot=not a.no_pivot, workers=a.workers, report_kind=a.report_kind,
-                    confirm_kind=ask_kind, empty_units=a.empty_units, confirm_empty=ask_empty)
+                    confirm_kind=ask_kind, empty_units=a.empty_units, confirm_empty=ask_empty, decimals=a.decimals)
         except KeyboardInterrupt:
             print("\nStopped.")
         except SystemExit as e:
@@ -5675,7 +6383,8 @@ def main(argv=None):
                   a.report_kind, None, a.empty_units, level_titles=level_titles,
                   fields=Path(pc.clean_path(a.fields)) if a.fields else None, fields_layer=a.fields_layer,
                   field_id=a.field_id,
-                  field_columns=[c for c in split_list(a.field_columns) if c] if a.field_columns is not None else None)
+                  field_columns=[c for c in split_list(a.field_columns) if c] if a.field_columns is not None else None,
+                  language=a.language, decimals=a.decimals)
         if res and (not res["check_ok"] or not (res.get("fields") or {}).get("check_ok", True)):
             sys.exit(3)
     except UserError as e:

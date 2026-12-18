@@ -194,6 +194,6 @@ def test_dashboard_counts_units_not_pieces(tmp_path):
     rp = report(tmp_path / "r_2026-01-10.gpkg", crops, harvest_classes(crops, step_rule(700)))
     _, _, out = run(tmp_path, [top, villages, strips], LV, rp, "2026-01-10", "s.xlsx")
     import openpyxl
-    text = " ".join(str(c) for r in openpyxl.load_workbook(out)["Dashboard"].iter_rows(values_only=True)
+    text = " ".join(str(c) for r in openpyxl.load_workbook(out, data_only=True)["Dashboard"].iter_rows(values_only=True)
                     for c in r if c)
     assert "Of the 3 strip units with crop" in text                    # 3 strips, not 6 pieces

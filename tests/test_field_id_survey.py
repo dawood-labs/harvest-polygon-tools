@@ -78,7 +78,7 @@ def admin(path):
 
 
 def field_rows(out):
-    ws = openpyxl.load_workbook(out)[hs.FIELD_SHEET]
+    ws = openpyxl.load_workbook(out, data_only=True)[hs.FIELD_SHEET]
     rows = list(ws.iter_rows(values_only=True))
     hr = next(i for i, r in enumerate(rows) if r[0] in ("mill", "field_id", hs.POLY_ID))
     body = [r for r in rows[hr + 1:] if r[0] not in ("Totals", hs.F_OUTSIDE)]
@@ -167,7 +167,7 @@ def test_nothing_identifies_the_fields_flag_error_and_one_question(tmp_path, mon
     assert "--field-id GROUP_COLUMN,ID_COLUMN" in flat
     # question mode: one question; 0 = each polygon is one field
     left = typed(monkeypatch, [str(bp), "", str(r1), "", "", str(sp), "0", "", "32631", "", str(tmp_path), "q",
-                               "", ""])
+                               "", "", ""])
     hs.main(["--ask"])
     text = capsys.readouterr().out
     assert list(left) == [], text
@@ -211,7 +211,7 @@ def test_survey_as_boundary_question_mode_equals_flag_mode(tmp_path, monkeypatch
     r1, _ = reports(tmp_path)
     (tmp_path / "q").mkdir()
     (tmp_path / "f").mkdir()
-    left = typed(monkeypatch, [str(sp), "", "", str(r1), "", "", "32631", "", str(tmp_path / "q"), "s", "", ""])
+    left = typed(monkeypatch, [str(sp), "", "", str(r1), "", "", "32631", "", str(tmp_path / "q"), "s", "", "", ""])
     hs.main(["--ask"])
     text = capsys.readouterr().out
     assert list(left) == [], text
@@ -228,7 +228,7 @@ def test_survey_as_boundary_question_mode_equals_flag_mode(tmp_path, monkeypatch
     h, stats, _ = stats_table(tmp_path / "f" / "s.xlsx")
     assert h[:2] == ("mill", "field_id") and len([r for r in stats if r[0] in ("M1", "M2")]) == 220
     # the Dashboard charts the first level (2 mills), not the 220 fields
-    cd = openpyxl.load_workbook(tmp_path / "f" / "s.xlsx")["Chart data"]
+    cd = openpyxl.load_workbook(tmp_path / "f" / "s.xlsx", data_only=True)["Chart data"]
     assert cd.cell(4, 1).value == "mill" and {cd.cell(5, 1).value, cd.cell(6, 1).value} == {"M1", "M2"}
     assert cd.cell(7, 1).value is None
 
@@ -237,7 +237,7 @@ def test_survey_as_boundary_answer_no_gives_the_old_questions(tmp_path, monkeypa
     sp = survey(tmp_path / "survey.gpkg")
     r1, _ = reports(tmp_path)
     left = typed(monkeypatch, [str(sp), "n", "2", "mill", "", "field_id", "", str(r1), "", "", "", "32631", "",
-                               str(tmp_path), "s", "", ""])
+                               str(tmp_path), "s", "", "", ""])
     hs.main(["--ask"])
     text = capsys.readouterr().out
     assert list(left) == [], text

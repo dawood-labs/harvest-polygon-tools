@@ -9,6 +9,7 @@ import contextlib
 import io
 import json
 import os
+import re
 import sys
 import zipfile
 from pathlib import Path
@@ -180,7 +181,7 @@ def hidden(out):
 
 
 def stats_table(out, sheet="Stats"):
-    wb = openpyxl.load_workbook(out)
+    wb = openpyxl.load_workbook(out, data_only=True)
     ws = wb[sheet]
     rows = list(ws.iter_rows(values_only=True))
     return rows[1], rows[2:], wb
@@ -360,13 +361,13 @@ def test_question_mode_first_report_then_only_the_new_report(tmp_path, monkeypat
     # first report: every question (boundary, 2 levels + titles, report, date, no previous, zone, unit, output)
     # (the boundary has two fields: level 2 takes the one that is left, only its title is asked)
     left = typed(monkeypatch, [str(bp), "2", "region", "Zone", "Part", str(r1), "", "", "", "32631", "2",
-                               str(tmp_path), "one", "", ""])
+                               str(tmp_path), "one", "", "", ""])
     hs.main(["--ask"])
     assert list(left) == [] and (tmp_path / "one.xlsx").is_file()
     text1 = capsys.readouterr().out
     assert "1) Boundary layer" not in text1 or "This folder already holds a season" not in text1
     # second report: the folder remembers the season, so only the report (and the name of class 282) is asked
-    left = typed(monkeypatch, ["", str(r2), "", "Cloud", str(tmp_path), "two", "", "", ""])     # Start, kind, close
+    left = typed(monkeypatch, ["", str(r2), "", "Cloud", str(tmp_path), "two", "", "", "", ""])  # language, Start, kind, close
     hs.main(["--ask"])
     text2 = capsys.readouterr().out
     assert list(left) == []
@@ -381,7 +382,7 @@ def test_question_mode_first_report_then_only_the_new_report(tmp_path, monkeypat
     assert close(rows2[-1][h2.index("Total Harvested Crop (15-01-2026)")], want_ha, 1e-6)
     # third report: the same report given again by mistake is refused; Enter keeps the name 'Cloud' ... but this
     # report has no 282, so no name question at all
-    left = typed(monkeypatch, ["", str(r2), str(r3), "", str(tmp_path), "three", "", "", ""])
+    left = typed(monkeypatch, ["", str(r2), str(r3), "", str(tmp_path), "three", "", "", "", ""])
     hs.main(["--ask"])
     text3 = capsys.readouterr().out
     assert list(left) == [] and "That report is already in the workbook" in text3 and "Name for class" not in text3
@@ -416,8 +417,8 @@ def test_edit_at_start_keeps_every_answer(tmp_path, monkeypatch, capsys):
     r1 = report(tmp_path / "r_2026-01-05.gpkg", crops, harvest_classes(
         crops, step_rule(400, lambda x, y: 282 if 1500 < y < 1800 and 300 < x < 1300 else None)))
     first = [str(bp), "2", "region", "Zone", "Part", str(r1), "2026-01-06", "", "", "Cloud", "32631", "2",
-             str(tmp_path), "one", "n"]                   # 'n' at Start? = edit
-    again = ["", "", "", "", "Section", "", "", "", "", "", "", "", "", "", ""]      # only the 2nd title changes
+             str(tmp_path), "one", "", "n"]               # language, 'n' at Start? = edit
+    again = ["", "", "", "", "Section", "", "", "", "", "", "", "", "", "", "", ""]  # only the 2nd title changes
     left = typed(monkeypatch, first + again + [""])
     hs.main(["--ask"])
     text = capsys.readouterr().out
@@ -431,7 +432,7 @@ def test_edit_at_start_keeps_every_answer(tmp_path, monkeypatch, capsys):
     assert meta["unit"] == "hectares" and meta["reports"][0]["date"] == "2026-01-06"
     # the short way for the next report has the same three ways
     r2 = report(tmp_path / "r_2026-01-15.gpkg", crops, harvest_classes(crops, step_rule(800)))
-    left = typed(monkeypatch, ["", str(r2), "", str(tmp_path), "two", "e", "", "2026-01-16", "", "", "", "", ""])
+    left = typed(monkeypatch, ["", str(r2), "", str(tmp_path), "two", "", "e", "", "2026-01-16", "", "", "", "", "", ""])
     hs.main(["--ask"])
     text = capsys.readouterr().out
     assert list(left) == [] and f"[{r2}]" in text and "[two]" in text
@@ -439,7 +440,7 @@ def test_edit_at_start_keeps_every_answer(tmp_path, monkeypatch, capsys):
     assert [r["date"] for r in meta["reports"]] == ["2026-01-06", "2026-01-16"]
     left = typed(monkeypatch, ["c"])                      # cancel writes nothing
     r3 = report(tmp_path / "r_2026-01-25.gpkg", crops, harvest_classes(crops, step_rule(1200)))
-    typed(monkeypatch, ["", str(r3), "", str(tmp_path), "three", "c", ""])
+    typed(monkeypatch, ["", str(r3), "", str(tmp_path), "three", "", "c", ""])
     hs.main(["--ask"])
     assert not (tmp_path / "three.xlsx").exists() and "Cancelled." in capsys.readouterr().out
 
@@ -807,7 +808,7 @@ def test_other_units_consistent_with_acres(tmp_path, unit):
             assert close(a * ACRE / m2, vu[k]["2026-01-10"][c], 1e-9)
     _, rows, wb = stats_table(ou)
     assert wb["Stats"]["A1"].value == f"All areas in {pc.UNIT_BY_KEY[unit].text}. Report date 10-01-2026."
-    assert wb["Stats"].cell(row=3, column=3).number_format.startswith("#,##0.000")
+    assert wb["Stats"].cell(row=3, column=3).number_format.startswith("#,##0.00;")      # 2 decimals shown, every unit
 
 
 # ---------------------------------------------------------------- workbook structure
@@ -824,7 +825,7 @@ def chart_refs(path):
 
 def test_workbook_structure_charts_and_pivot(tmp_path):
     bp, rps, dates, outs, res, txt = chain3(tmp_path)
-    wb = openpyxl.load_workbook(outs[-1])
+    wb = openpyxl.load_workbook(outs[-1], data_only=True)
     assert wb.sheetnames == ["Dashboard", "Stats", "Pivot", "Chart data", hs.DATA_SHEET]
     assert wb["Chart data"].sheet_state == "hidden"
     assert [w.title for w in wb.worksheets if w.sheet_state == "visible"] == ["Dashboard", "Stats", "Pivot"]
@@ -854,21 +855,21 @@ def test_workbook_structure_charts_and_pivot(tmp_path):
         cdef = z.read("xl/pivotCache/pivotCacheDefinition1.xml").decode()
         ptab = z.read("xl/pivotTables/pivotTable1.xml").decode()
         header, rows, _ = stats_table(outs[-1])
-        n_val = len(header) - 2 - 4                      # shown: all but the 2 levels and the 4 total columns
-        last_col = openpyxl.utils.get_column_letter(len(header))
+        n_val = len(header) - 2 - 2                      # shown: all but the 2 levels and the 2 % columns
+        last_col = openpyxl.utils.get_column_letter(len(header) - 2)        # the % columns are not pivot fields
         assert 'refreshOnLoad="1"' in cdef and 'sheet="Stats"' in cdef
         assert f'ref="A2:{last_col}{2 + len(rows) - 1}"' in cdef          # the table without its Totals row
-        assert f'recordCount="{len(rows) - 1}"' in cdef and cdef.count("<cacheField ") == len(header)
-        assert ptab.count("<pivotField ") == len(header) and ptab.count('dataField="1"') == n_val     # 4 unticked
+        assert f'recordCount="{len(rows) - 1}"' in cdef and cdef.count("<cacheField ") == len(header) - 2
+        assert ptab.count("<pivotField ") == len(header) - 2 and ptab.count('dataField="1"') == n_val
         assert "pageField" not in ptab and '<field x="-2"' in ptab and ptab.count("<dataField ") == n_val
         assert 'name="Sum of Total Crop Area"' in ptab and 'rowHeaderCaption="region / block"' in ptab
         assert "r:id" not in ptab.split(">", 1)[0]
-        assert "<f>" not in z.read("xl/worksheets/sheet2.xml").decode()       # no formulas anywhere
+        assert "<f>" not in z.read("xl/worksheets/sheet3.xml").decode()       # the pivot sheet: values only
     pv = wb["Pivot"]
     top = hs.PIVOT_TOP
     assert pv["A1"].value == "Harvest by region and block" and pv.cell(row=top, column=1).value == "region / block"
     heads = [pv.cell(row=top, column=2 + j).value for j in range(n_val)]
-    assert heads == [f"Sum of {h}" for h in header[2:-4]]
+    assert heads == [f"Sum of {h}" for h in header[2:-2]]
     assert pv.cell(row=top, column=2 + n_val).value is None
     assert any(sel.activeCell == f"B{top + 1}" for sel in pv.sheet_view.selection)     # inside: field list shows
     body = [r for r in pv.iter_rows(min_row=top + 1, max_col=1 + n_val)]
@@ -881,7 +882,7 @@ def test_workbook_structure_charts_and_pivot(tmp_path):
     res2, _, o2 = run(tmp_path, bp, ["region", "block"], rps[0], "2026-01-05", "np.xlsx", pivot=False)
     with zipfile.ZipFile(o2) as z:
         assert not any("pivot" in n for n in z.namelist())
-    pv2 = openpyxl.load_workbook(o2)["Pivot"]            # the same cells, as a plain table
+    pv2 = openpyxl.load_workbook(o2, data_only=True)["Pivot"]            # the same cells, as a plain table
     assert pv2["A1"].value == "Harvest by region and block" and pv2.cell(row=hs.PIVOT_TOP, column=2).value
 
 
@@ -890,7 +891,7 @@ def test_one_report_dashboard_note(tmp_path):
     crops = crop_squares()
     rp = report(tmp_path / "r.gpkg", crops, harvest_classes(crops, step_rule(700)))
     _, _, out = run(tmp_path, bp, ["region"], rp, "2026-01-10", "s.xlsx")
-    d = openpyxl.load_workbook(out)["Dashboard"]
+    d = openpyxl.load_workbook(out, data_only=True)["Dashboard"]
     texts = [c.value for row in d.iter_rows() for c in row if isinstance(c.value, str)]
     assert any(t.startswith("The progress line and the harvest pace appear from the second") for t in texts)
     assert any("First report of the season" in t for t in texts)
@@ -934,7 +935,8 @@ def test_dashboard_tiles_table_and_charts():
     res = dash_res(period=[300.0, 200.0, 200.0])
     dash, cd, blocks = draw(res)
     assert [dash.cell(row=7, column=c).value for c in (2, 4, 6, 8, 10)] == [1500.0, 700.0, 800.0, 20.0, "06-03-2026"]
-    assert dash["D8"].value == "46.7 % of the crop" and dash["F8"].value == "53.3 % of the crop"
+    assert close(dash["D8"].value, 0.4666666666, 1e-6) and close(dash["F8"].value, 0.5333333333, 1e-6)
+    assert dash["D8"].number_format == '0.0" "%" of the crop"'          # shown as '46.7 % of the crop'
     assert dash["H8"].value == "acres per day over 10 days"          # 200 in 10 days = 20 a day
     assert dash["J8"].value == "about 40 days at the latest pace"    # 800 left / 20 a day; 25 Jan + 40 days
     for r in (6, 7, 8):                                 # no text leaves its tile
@@ -1015,18 +1017,22 @@ def test_awkward_field_names_and_titles(tmp_path):
     crops = crop_squares()
     rp = report(tmp_path / "r.gpkg", crops, harvest_classes(crops, step_rule(700)))
     res, txt, out = run(tmp_path, bp, [AWKWARD[0], AWKWARD[1], AWKWARD[5]], rp, "2026-01-10", "s.xlsx")
-    wb = openpyxl.load_workbook(out)
+    wb = openpyxl.load_workbook(out, data_only=True)
     for n in wb.sheetnames:
         assert len(n) <= 31 and not any(ch in n for ch in "[]:*?/\\")
     assert len({n.casefold() for n in wb.sheetnames}) == len(wb.sheetnames)
     header, rows, _ = stats_table(out)
     assert header[:3] == (AWKWARD[0], AWKWARD[1], AWKWARD[5])
     assert "=1+1" in [r[2] for r in rows]                                # text, not a formula
-    with zipfile.ZipFile(out) as z:
-        assert all("<f>" not in z.read(n).decode() for n in z.namelist() if n.startswith("xl/worksheets/"))
+    with zipfile.ZipFile(out) as z:                                     # the tool's own formulas only
+        assert all("1+1" not in f for n in z.namelist() if n.startswith("xl/worksheets/")
+                   for f in re.findall(r"<f>([^<]*)</f>", z.read(n).decode()))
+    raw = openpyxl.load_workbook(out)["Stats"]
+    assert all(c.data_type != "f" for row in raw.iter_rows(max_col=3) for c in row)    # names: never formulas
+    assert "=1+1" in [c.value for c in raw["C"] if c.data_type == "s"]
     res2, txt2, out2 = run(tmp_path, bp, [AWKWARD[2], AWKWARD[3]], rp, "2026-01-10", "t.xlsx",
                            titles=["Zone title", "Sub: unit / part"])
-    wb2 = openpyxl.load_workbook(out2)
+    wb2 = openpyxl.load_workbook(out2, data_only=True)
     assert wb2["Pivot"]["A1"].value == "Harvest by Zone title and Sub: unit / part"
     h2, _, _ = stats_table(out2)
     assert h2[:2] == ("Zone title", "Sub: unit / part")
@@ -1128,7 +1134,7 @@ def test_question_mode(tmp_path):
                "",                                              # date from the file name
                "",                                              # first report
                "",                                              # no field survey
-               "EPSG:32631", "", "", "", ""]                    # projection, unit, folder, name, Start
+               "EPSG:32631", "", "", "", "", ""]                # projection, unit, folder, name, language, Start
     code, txt = ask(answers)
     assert code == 0, txt
     assert "1) region (2 values, e.g. North, South)" in txt
@@ -1146,7 +1152,7 @@ def test_question_mode(tmp_path):
     # second report: the previous run's answers are the defaults, the last workbook is offered as previous
     rp2 = report(tmp_path / "Harvest_2026-01-20_x.gpkg", crops, harvest_classes(crops, step_rule(900)), field="cls")
     # ('n' at "Add the next report to this season?" asks for all the questions again)
-    answers = ["n", str(bp), "", "", "", "", "", str(rp2), "", "", "", "", "", "", "", "", "", ""]   # last: report kind
+    answers = ["n", str(bp), "", "", "", "", "", str(rp2), "", "", "", "", "", "", "", "", "", "", ""]  # last: kind
     code, txt = ask(answers)
     assert code == 0, txt
     assert "This folder already holds a season:" in txt and "A previous run was found:" in txt
@@ -1162,7 +1168,7 @@ def test_question_mode_rejects_wrong_answers(tmp_path):
     crops = crop_squares()
     rp = report(tmp_path / "r.gpkg", crops, harvest_classes(crops, step_rule(700)))
     answers = [str(bp), "5", "2", "1", "", "1", "2", "", str(rp), "2026-13-01", "12-01-2026",
-               str(tmp_path / "missing.xlsx"), "", "", "EPSG:32631", "", "", "", ""]
+               str(tmp_path / "missing.xlsx"), "", "", "EPSG:32631", "", "", "", "", ""]
     code, txt = ask(answers)
     assert code == 0, txt
     assert "Type a number from 1 to 3." in txt

@@ -219,6 +219,7 @@ levels, projection, unit) and asks `Add the next report to this season? [Y/n]`. 
 | `2) Report date` | - | the date in the file name |
 | `   Name for class ...` (only for a class other than 81 and 82) | a name | the code, or the name used before |
 | `3) Output folder` and `Output name` | - | next to the report, `<report name>_stats` |
+| `4) Language of the workbook: 1) English   2) Thai` | `1` or `2` | the language of the previous workbook |
 
 Everything else comes from the previous workbook. The tool never asks what has only one possible answer: with
 two fields and two levels it takes the field that is left for level 2 and asks only its title; and when the levels
@@ -248,6 +249,7 @@ python harvest_stats_excel.py
 | `   Name for class 282 [282]:` (only when the report holds a class other than 81 and 82) | a name, e.g. `Cloud` | the code (or the name used before) |
 | `6) Projection ...` and `Unit for areas:` | as in Tools 1 and 2 | the previous workbook's (must stay the same) |
 | `7) Output folder [...]:` / `   Output name (saved as .xlsx) [...]:` | a folder / a name | report folder / report name + `_stats` |
+| `8) Language of the workbook: 1) English   2) Thai` | `1` = English, `2` = Thai | the previous workbook's language, else English |
 | `Start? [Y = start, e = edit the answers, c = cancel]:` | `e` (or `n`) = all the questions again, your answers as the defaults; `c` = cancel | start |
 
 **One file per level (no join in QGIS needed).** If your levels are separate files (e.g. region 1 polygon,
@@ -284,9 +286,14 @@ What the workbook holds:
 |---|---|
 | Dashboard | key numbers in tiles (with harvest pace and an estimated finish date), key findings as text, charts, a progress table |
 | Stats | one row per unit; `Crop Harvested on DD-MM-YYYY` = harvested in that period only; `Totals` row |
-| Pivot | pivot table: one row per unit, columns = total crop and harvested in each period (tick more fields in the list on the right) |
+| Pivot | pivot table: one row per unit, columns = total crop, harvested in each period, total harvested and total remaining (the % are on `Stats`) |
 | Field data | only with a field survey (question 5b): one row per field id, see below |
 | Chart data (hidden) | the numbers of the charts |
+
+In Thai the sheets are named ภาพรวม, สถิติ, ข้อมูลแปลง, ตารางสรุป Pivot, ข้อมูลกราฟ. All areas are shown with 2
+decimals, km2 with 6 (the cells keep the exact value; flag `--decimals 3` for 3). Total harvested, total remaining, the %
+columns and the `Totals` row are Excel formulas: change a period value and they follow. The `Totals` row adds up
+only the rows a filter shows.
 
 **Field-wise workbook only (no administrative units).** Give the field survey at question 1 and press Enter at
 `Make the field-wise workbook, one row per field?`. Flags: `--boundary survey.shp --fields survey.shp` (no
@@ -301,7 +308,7 @@ at 1 in each mill), the tool uses two columns together: the id plus a group colu
 
 **Field data sheet.** Give the field survey at question 5b (flags: `--fields survey.shp`). Each field id is one row:
 its id, its survey columns (zone, variety, planting date, ...), the boundary units it lies in (when the boundary is
-another layer), its survey area, the crop mapped in it, the same per-report columns as `Stats`, the totals and %,
+another layer), its survey area, the crop mapped in it, the same per-report columns as `Stats`, `Total Harvested Crop`, `Total Remaining Crop` and their %,
 and three more columns:
 
 | Column | Rule |

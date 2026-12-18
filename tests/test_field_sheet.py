@@ -61,7 +61,7 @@ def chain(d, bp, rps, name, fields=None, **kw):
 
 def field_table(out):
     """(note lines, header, {first cell: row}, outside row, totals row) of the sheet 'Field data'."""
-    ws = openpyxl.load_workbook(out)[hs.FIELD_SHEET]
+    ws = openpyxl.load_workbook(out, data_only=True)[hs.FIELD_SHEET]
     rows = list(ws.iter_rows(values_only=True))
     hr = next(i for i, r in enumerate(rows) if r[0] in ("field_id", "fid", "plot_id", "name"))
     body = rows[hr + 1:]
@@ -165,7 +165,7 @@ def test_field_sheet_equals_hand_computation_cumulative_and_incremental(tmp_path
         assert "Field data check" in txt and "(outside the field survey)" in txt
     assert "+ harvested before this report (carried over)" in txt_i.split("Field data check")[1]
     # layout: after Stats, visible, frozen, filtered, real dates
-    wb = openpyxl.load_workbook(out_c)
+    wb = openpyxl.load_workbook(out_c, data_only=True)
     assert wb.sheetnames == ["Dashboard", "Stats", hs.FIELD_SHEET, "Pivot", "Chart data", hs.DATA_SHEET]
     assert wb[hs.FIELD_SHEET].sheet_state == "visible"
     hr = 6                                                # 4 note lines, then the header in row 5: data from row 6
@@ -259,7 +259,7 @@ def test_field_id_picked_or_asked(tmp_path, monkeypatch, capsys, _state_dir):
     left = typed(monkeypatch, [str(bp), "2", "region", "", "", str(rp), "", "",      # boundary .. first report
                                str(fp), "1",                                         # field survey, id = plot_id
                                "farm_id",                                            # leave farm_id out
-                               "32631", "", str(tmp_path), "q", "", ""])
+                               "32631", "", str(tmp_path), "q", "", "", ""])
     hs.main(["--ask"])
     text = capsys.readouterr().out
     assert list(left) == [], text
@@ -302,7 +302,7 @@ def test_next_report_asks_nothing_new_and_missing_or_changed_layer(tmp_path, mon
     rps = reports(tmp_path)
     run(tmp_path, bp, ["region", "block"], rps[0], DATES[0], "one.xlsx", fields=fp)
     # the short way: the same answers as a season without fields
-    left = typed(monkeypatch, ["", str(rps[1]), "", str(tmp_path), "two", "", "", ""])     # Start, kind, close
+    left = typed(monkeypatch, ["", str(rps[1]), "", str(tmp_path), "two", "", "", "", ""])     # Start, kind, close
     hs.main(["--ask"])
     text = capsys.readouterr().out
     assert list(left) == [], text
@@ -318,7 +318,7 @@ def test_next_report_asks_nothing_new_and_missing_or_changed_layer(tmp_path, mon
     flat = " ".join(txt.split())
     assert code == 2 and "the previous workbook has the sheet 'Field data', made from the field survey layer " \
                          "fields.gpkg, but that file is not found any more at" in flat and "Give the field" in flat
-    left = typed(monkeypatch, ["", str(moved / fp.name), str(rps[2]), "", str(tmp_path), "three", "", "", ""])
+    left = typed(monkeypatch, ["", str(moved / fp.name), str(rps[2]), "", str(tmp_path), "three", "", "", "", ""])
     hs.main(["--ask"])
     text = capsys.readouterr().out
     assert list(left) == [], text
