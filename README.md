@@ -292,7 +292,7 @@ Questions (Enter keeps the value in [brackets]):
    Unit for areas:
 7) Output folder [...]:
    Output name (saved as .xlsx) [report_stats]:
-8) Language of the workbook: 1) English   2) Thai
+8) Language of the workbook: 1) English   2) Thai   3) Both (two workbooks, English and Thai)
 Start? [Y = start, e = edit the answers, c = cancel]:
 ```
 
@@ -358,7 +358,7 @@ python harvest_stats_excel.py --boundary D:\data\levels --report report_2026-01-
 
 Other flags: `--date`, `--class-field`, `--class-names 282=Cloud`, `--unit`, `--utm`, `--no-pivot`, `--boundary-layer`
 (one boundary file only), `--report-layer`, `--fields`, `--fields-layer`, `--field-id`, `--field-columns` (see
-"Field-wise sheet"), `--language en|th`, `--decimals N` (see "Language, formulas and decimals").
+"Field-wise sheet"), `--language en|th|both`, `--decimals N` (see "Language, formulas and decimals").
 
 Memory: before reading the report the tool looks at the free memory of the machine (minus the same buffer as the
 other tools: 20 % of it, between 0.5 and 1 GB). A report that fits is read at once; a larger one is read in parts and
@@ -476,6 +476,17 @@ The last row is `Totals` (the percentages are computed from the totals).
   Default English. A later report keeps the language of the previous workbook; choosing another one rewrites the
   whole workbook in it (a NOTE says so). All texts are in one table at the top of the script (`TEXTS`): a wording
   fix is one line. Thai cells use the font Tahoma (on every Windows / Office).
+- **Both languages in one run.** `--language both` (answer `3` at the language question) writes two workbooks:
+  one in English (to check the work) and one in Thai (for the client). The slow part (reading the layers and
+  adding up the areas) runs once; only the writing is done twice. On Linux the two are written at the same time;
+  on other systems one after the other. The two files hold exactly the same numbers. They replace the old files
+  only when both are complete: if anything fails, the old files stay as they were.
+  - File names: the output name you give is the base, and `_en` / `_th` is added: `--out stats.xlsx` gives
+    `stats_en.xlsx` and `stats_th.xlsx`. A name that already ends with `_en` or `_th` is not doubled:
+    `stats_th.xlsx` also gives `stats_en.xlsx` and `stats_th.xlsx`.
+  - The joined boundary layer (several boundary files) is written once: `stats_boundary_levels.gpkg`.
+  - Next report: give either file as the previous workbook. The run makes both files again, unless you choose
+    one language. The question mode offers `3` (both) again.
 - **Live formulas.** Cells that come from other cells are Excel formulas, so an edit in a period column updates
   the rest:
   - `Stats` and `Field data`, every row: Total Harvested = SUM of the period columns of the row; Total Remaining =

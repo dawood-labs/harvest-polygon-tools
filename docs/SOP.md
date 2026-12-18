@@ -219,7 +219,7 @@ levels, projection, unit) and asks `Add the next report to this season? [Y/n]`. 
 | `2) Report date` | - | the date in the file name |
 | `   Name for class ...` (only for a class other than 81 and 82) | a name | the code, or the name used before |
 | `3) Output folder` and `Output name` | - | next to the report, `<report name>_stats` |
-| `4) Language of the workbook: 1) English   2) Thai` | `1` or `2` | the language of the previous workbook |
+| `4) Language of the workbook: 1) English   2) Thai   3) Both ...` | `1`, `2` or `3` | the language of the previous workbook (`3` when the last run made both) |
 
 Everything else comes from the previous workbook. The tool never asks what has only one possible answer: with
 two fields and two levels it takes the field that is left for level 2 and asks only its title; and when the levels
@@ -249,7 +249,7 @@ python harvest_stats_excel.py
 | `   Name for class 282 [282]:` (only when the report holds a class other than 81 and 82) | a name, e.g. `Cloud` | the code (or the name used before) |
 | `6) Projection ...` and `Unit for areas:` | as in Tools 1 and 2 | the previous workbook's (must stay the same) |
 | `7) Output folder [...]:` / `   Output name (saved as .xlsx) [...]:` | a folder / a name | report folder / report name + `_stats` |
-| `8) Language of the workbook: 1) English   2) Thai` | `1` = English, `2` = Thai | the previous workbook's language, else English |
+| `8) Language of the workbook: 1) English   2) Thai   3) Both ...` | `1` = English, `2` = Thai, `3` = both (two files) | the previous workbook's language, else English (`3` when the last run made both) |
 | `Start? [Y = start, e = edit the answers, c = cancel]:` | `e` (or `n`) = all the questions again, your answers as the defaults; `c` = cancel | start |
 
 **One file per level (no join in QGIS needed).** If your levels are separate files (e.g. region 1 polygon,
@@ -294,6 +294,12 @@ In Thai the sheets are named ภาพรวม, สถิติ, ข้อม�
 decimals, km2 with 6 (the cells keep the exact value; flag `--decimals 3` for 3). Total harvested, total remaining, the %
 columns and the `Totals` row are Excel formulas: change a period value and they follow. The `Totals` row adds up
 only the rows a filter shows.
+
+**English and Thai together.** Answer `3` at the language question (flag `--language both`). One run writes two
+files with the same numbers: `<name>_en.xlsx` (to check) and `<name>_th.xlsx` (for the client). A name that already
+ends with `_en` or `_th` is not doubled. On Linux the two are written at the same time; on other systems one
+after the other. For the next report give either file as the previous workbook; both files
+are made again.
 
 **Field-wise workbook only (no administrative units).** Give the field survey at question 1 and press Enter at
 `Make the field-wise workbook, one row per field?`. Flags: `--boundary survey.shp --fields survey.shp` (no

@@ -39,9 +39,9 @@ Steps
      incremental report, the harvest of the earlier reports is carried over) and the workbook is written: Dashboard, Stats, Pivot (a real
      pivot table on Stats), the hidden sheet with the numbers of the charts, hidden data sheet.
   5. Written under a temporary name and swapped in at the end. The workbook is in English or Thai (--language; all
-     texts in TEXTS), areas are shown with AREA_DECIMALS (2) decimals, and the cells derived from other cells
-     (total harvested / remaining, %, Totals, dashboard and chart numbers) are live Excel formulas saved with their
-     results.
+     texts in TEXTS; --language both writes the two from one run: <out>_en.xlsx and <out>_th.xlsx), areas are
+     shown with AREA_DECIMALS (2) decimals, and the cells derived from other cells (total harvested / remaining,
+     %, Totals, dashboard and chart numbers) are live Excel formulas saved with their results.
 
 Run without arguments (or with --ask) for questions; every answer is also a flag:
     python harvest_stats_excel.py --boundary units.shp --levels FIELD1,FIELD2 --report report.shp
@@ -50,7 +50,7 @@ Run without arguments (or with --ask) for questions; every answer is also a flag
         [--class-field predicted] [--unit acres|hectares|rai|m2|km2] [--utm 47N | EPSG:32647]
         [--allow-non-utm] [--out stats.xlsx] [--no-pivot] [--boundary-layer NAME] [--report-layer NAME]
         [--fields survey.shp] [--fields-layer NAME] [--field-id COLUMN | GROUP,ID] [--field-columns a,b,c]
-        [--language en|th] [--decimals 2]
+        [--language en|th|both] [--decimals 2]
     python harvest_stats_excel.py --boundary survey.shp --fields survey.shp --report report.shp
 """
 import argparse
@@ -133,6 +133,10 @@ LANGUAGES = {"en": "English", "th": "Thai"}
 LANGUAGE_WORDS = {"en": "en", "english": "en", "eng": "en", "1": "en",
                   "th": "th", "thai": "th", "ไทย": "th", "ภาษาไทย": "th", "2": "th"}
 LANG_FONTS = {"en": "Arial", "th": "Tahoma"}     # Tahoma: Thai letters on every Windows / Office installation
+# 'both' = one run writes two workbooks, <name>_en.xlsx and <name>_th.xlsx, from the same numbers (language_paths)
+BOTH = "both"
+CHOICE_WORDS = dict(LANGUAGE_WORDS, **{"both": BOTH, "3": BOTH, "en+th": BOTH, "en,th": BOTH, "th+en": BOTH})
+CHOICE_TEXT = {"en": "English", "th": "Thai", BOTH: "English and Thai (two workbooks)"}
 AREA_DECIMALS = 2          # decimals SHOWN for every area in the workbook (all units); the values stay exact
 MAX_DECIMALS = 6
 _VIEW = {"lang": "en", "dec": AREA_DECIMALS}     # language and decimals of the workbook being written
@@ -350,6 +354,39 @@ def language_code(v, default=None):
     if v is None:
         return default
     return LANGUAGE_WORDS.get(str(v).strip().casefold(), default)
+
+
+def language_choice(v, default=None):
+    """'en', 'th' or 'both' (both, 3, en+th ... as well as every word of language_code); None (or default) else."""
+    if v is None:
+        return default
+    return CHOICE_WORDS.get(str(v).strip().casefold(), default)
+
+
+def choice_languages(choice):
+    """The languages written for a choice: ['en', 'th'] for 'both', else [choice]."""
+    return ["en", "th"] if choice == BOTH else [choice]
+
+
+LANG_TAIL = re.compile(r"[_-](en|th)$", re.IGNORECASE)
+
+
+def language_paths(out):
+    """The two workbooks of a 'both' run: the name given is the base, '_en' / '_th' is added before .xlsx. A name
+    that already ends with _en or _th (or -en / -th, any case) loses that end first, so report_en.xlsx gives
+    report_en.xlsx and report_th.xlsx, never report_en_en.xlsx. Returns (base path, {'en': path, 'th': path})."""
+    out = Path(out)
+    stem = LANG_TAIL.sub("", out.stem) or out.stem
+    base = out.with_name(stem + out.suffix)
+    return base, {lang: out.with_name(f"{stem}_{lang}{out.suffix}") for lang in ("en", "th")}
+
+
+def default_choice(remembered=None, prev_meta=None):
+    """The language offered by the questions: 'both' when the last run of this folder chose both or the previous
+    workbook was written as one of a pair; else the previous workbook's language, else the remembered one."""
+    if language_choice(remembered) == BOTH or (prev_meta or {}).get("languages"):
+        return BOTH
+    return language_code((prev_meta or {}).get("language")) or language_choice(remembered) or "en"
 
 
 def default_decimals(unit):
@@ -4398,12 +4435,25 @@ def _fill_cached(path, cache, tmp):
     os.replace(tmp, path)
 
 
-def save_atomic(wb, out):
-    """Save under a temporary name in the same folder, then replace the target. If the target cannot be
-    replaced (open in Excel), the new file is kept under another name and that name is returned with a note.
-    Formula cells get their values as cached results (fill_cached)."""
+def temp_path(out, pid=None):
+    """The hidden temporary file a workbook is saved to before it replaces `out` (same folder)."""
     out = Path(out)
-    tmp = out.with_name(f".{out.stem}.tmp{os.getpid()}.xlsx")
+    return out.with_name(f".{out.stem}.tmp{os.getpid() if pid is None else pid}.xlsx")
+
+
+def remove_temp(tmp):
+    """Delete a temporary workbook of this run and the work file of fill_cached, if they are there."""
+    for p in (Path(tmp), Path(str(tmp) + ".cache")):
+        try:
+            p.unlink()
+        except FileNotFoundError:
+            pass
+        except OSError:
+            pass
+
+
+def save_temp(wb, tmp):
+    """Save the workbook complete (formula results filled in, package tested) to the temporary file tmp."""
     try:
         wb.save(str(tmp))
         fill_cached(tmp, getattr(wb, "_cached_values", None))
@@ -4411,6 +4461,16 @@ def save_atomic(wb, out):
             bad = z.testzip()
             if bad:
                 raise UserError(f"the saved workbook is damaged ({bad}); nothing was replaced")
+    except BaseException:
+        remove_temp(tmp)
+        raise
+
+
+def swap_in(tmp, out):
+    """Move the saved temporary file into place. If the target cannot be replaced (open in Excel), the new file
+    is kept under another name and that name is returned with a note."""
+    out = Path(out)
+    try:
         try:
             os.replace(tmp, out)
             return out, None
@@ -4420,11 +4480,15 @@ def save_atomic(wb, out):
             return alt, (f"could not replace {out.name} ({e.strerror or e}); is it open in Excel? The old file is "
                          f"unchanged and the new workbook is saved as {alt}")
     finally:
-        if tmp.exists():
-            try:
-                tmp.unlink()
-            except OSError:
-                pass
+        remove_temp(tmp)
+
+
+def save_atomic(wb, out):
+    """Save under a temporary name in the same folder, then replace the target (save_temp, swap_in). Formula
+    cells get their values as cached results (fill_cached)."""
+    tmp = temp_path(out)
+    save_temp(wb, tmp)
+    return swap_in(tmp, out)
 
 
 def made_by_this_tool(p):
@@ -4674,11 +4738,13 @@ def run(boundary, levels, report, date, out, previous=None, utm=None, unit=None,
     fields = the field survey layer for the sheet 'Field data' (optional; a later report of a season that has the
     sheet goes on with the layer stored in the previous workbook); field_id = its id column (default: found, see
     pick_field_id); field_columns = the columns carried into the sheet (default: default_field_columns).
-    language = 'en' or 'th' (the texts of the workbook) and decimals = decimals shown for areas; None = as in the
-    previous workbook, else English and AREA_DECIMALS."""
-    if language is not None and language_code(language) is None:
-        raise UserError(f"language must be one of: {', '.join(LANGUAGES)} (English or Thai); got {language!r}")
-    language = language_code(language)
+    language = 'en' or 'th' (the texts of the workbook) or 'both' (two workbooks from the same numbers, see
+    language_paths) and decimals = decimals shown for areas; None = as in the previous workbook, else English and
+    AREA_DECIMALS."""
+    if language is not None and language_choice(language) is None:
+        raise UserError(f"language must be one of: {', '.join(LANGUAGES)} or {BOTH} (English, Thai or both); "
+                        f"got {language!r}")
+    language = language_choice(language)
     decimals = check_decimals(decimals) if decimals is not None else None
     if empty_units not in (None, "keep", "drop"):
         raise UserError("empty units must be keep or drop")
@@ -4699,10 +4765,18 @@ def run(boundary, levels, report, date, out, previous=None, utm=None, unit=None,
         raise UserError(f"output folder does not exist: {out.parent}")
     if not pc.folder_writable(out.parent):
         raise UserError(f"cannot write in the output folder {out.parent}")
-    lock = excel_lock(out)
-    if lock:
-        raise UserError(f"the output {out.name} is open in another program ({lock}). Close it in Excel and run "
-                        f"again, or choose another output name.")
+    prev_read = None
+    if previous and language in (None, BOTH):
+        # read now: a previous workbook written as one of a pair makes this run 'both' too, and that decides the
+        # names of the files written (the two workbooks and the joined boundary)
+        prev_read = read_previous_all(previous)
+        if language is None and prev_read[0].get("languages"):
+            language = BOTH
+    for o in ([out] if language != BOTH else language_paths(out)[1].values()):
+        lock = excel_lock(o)
+        if lock:
+            raise UserError(f"the output {o.name} is open in another program ({lock}). Close it in Excel and run "
+                            f"again, or choose another output name.")
     single = len(b_paths) == 1 and not b_paths[0].is_dir()
     checks = [(report, "report", report_layer, "--report-layer")]
     if single:
@@ -4771,7 +4845,7 @@ def run(boundary, levels, report, date, out, previous=None, utm=None, unit=None,
             n = "boundary: " + line[0].lower() + line[1:]
             print(f"NOTE: {n}")
             notes.append(n)
-        boundary = write_joined(plan, joined_path(out))
+        boundary = write_joined(plan, joined_path(out if language != BOTH else language_paths(out)[0]))
         cut = bool(plan.get("pieces"))
         sources = [{"file": file_sig(x["path"]), "layer": x.get("layer"), "field": x["field"], "level": x["level"]}
                    for x in plan["levels"]]
@@ -4790,10 +4864,11 @@ def run(boundary, levels, report, date, out, previous=None, utm=None, unit=None,
 
     prev_meta, prev_values, labels, prev_fvalues = None, {}, {}, None
     if previous:
-        if previous == out:
-            notes.append(f"the new workbook replaces the previous one ({out.name}); its history is carried over.")
+        if previous in ([out] if language != BOTH else language_paths(out)[1].values()):
+            notes.append(f"the new workbook replaces the previous one ({previous.name}); its history is carried "
+                         f"over.")
             print(f"NOTE: {notes[-1]}")
-        prev_meta, prev_values, read_lab, prev_fvalues = read_previous_all(previous)
+        prev_meta, prev_values, read_lab, prev_fvalues = prev_read or read_previous_all(previous)
         if plan is not None and all(lv["title"] == lv["field"] for lv in levels):     # titles of the season
             old = {x["field"]: x.get("title") for x in prev_meta["levels"]}
             levels = [dict(lv, title=old.get(lv["field"]) or lv["title"]) for lv in levels]
@@ -4807,7 +4882,7 @@ def run(boundary, levels, report, date, out, previous=None, utm=None, unit=None,
                             f"the whole season.")
         code_map = prev_map
         old_lang = language_code(prev_meta.get("language"), "en")
-        if language is not None and language != old_lang:
+        if language is not None and language != BOTH and language != old_lang:
             n = (f"the previous workbook is in {LANGUAGES[old_lang]}; this workbook is written in "
                  f"{LANGUAGES[language]} (every sheet is written again, so all of it is in {LANGUAGES[language]}; "
                  f"names from your data and column titles you typed stay as they are). The next report keeps "
@@ -4852,6 +4927,8 @@ def run(boundary, levels, report, date, out, previous=None, utm=None, unit=None,
             "allow_non_utm": bool(allow_non_utm), "language": language, "decimals": decimals,
             "started": time.strftime("%Y-%m-%d %H:%M:%S"),
             "status": "running", "pid": os.getpid()}
+    if language == BOTH:
+        info["outs"] = {k: str(v) for k, v in language_paths(out)[1].items()}
     if fmeta:
         info.update(fields=fmeta["path"], fields_layer=fmeta["layer"], field_id=fmeta["id"],
                     field_columns=fmeta["columns"])
@@ -5059,7 +5136,7 @@ def _run(boundary, levels, report, date, out, previous, area_crs, unit, class_fi
                     + ". The values are written as they are and highlighted.")
 
     # ---- write
-    pc.tick("writing the workbook")
+    pc.tick("writing the workbook" if language != BOTH else "writing the two workbooks (English and Thai)")
     meta = {"tool": TOOL, "format_version": FORMAT_VERSION, "unit": unit.key, "crs": crs_text(area_crs),
             "levels": levels, "boundary": file_sig(boundary), "reports": reports,
             "labels": [{"code": c, "date": d, "text": t} for (c, d), t in sorted(labels.items())],
@@ -5071,12 +5148,22 @@ def _run(boundary, levels, report, date, out, previous, area_crs, unit, class_fi
         meta["cut_levels"] = True                       # the rows are pieces of crossing levels (kept all season)
     if fs is not None:
         meta["fields"] = dict(fmeta, first_date=fs["first_date"])
-    wb, facts = build_workbook(tab, levels, unit, area_crs, meta,
-                               {"report": report.name, "boundary": boundary.name},
-                               previous.name if previous else None, pivot, fs)
-    written, note = save_atomic(wb, out)
-    if note:
-        warn(warns, note)
+    job = (tab, levels, unit, area_crs, meta, {"report": report.name, "boundary": boundary.name},
+           previous.name if previous else None, pivot, fs)
+    if language != BOTH:
+        written, note, facts = write_one(job, language, out)
+        if note:
+            warn(warns, note)
+        files = {language: written}
+    else:
+        files = {}
+        for lang, (written, note, facts_l) in zip(("en", "th"), write_pair(job, language_paths(out)[1])):
+            files[lang] = written
+            if note:
+                warn(warns, note)
+            if lang == "en":
+                facts = facts_l
+        written = files["en"]
     pc.tick("done")
 
     # ---- result
@@ -5089,7 +5176,8 @@ def _run(boundary, levels, report, date, out, previous, area_crs, unit, class_fi
            "check_ok": ok, "kind": kind, "carried": carried, "prev_total": prev_T if prev_meta else None, "rows": len(tab.keys), "left_out": len(tab.left_out), "no_crop": len(tab.no_crop), "left_out_area": tab.left_out_area,
            "outside": outside_now, "warnings": warns, "notes": notes, "dates": tab.dates, "facts": facts,
            "values": values, "codes": rep["codes"], "unit": unit.key,
-           "joined": str(boundary) if sources else None}
+           "joined": str(boundary) if sources else None,
+           "files": {k: str(v) for k, v in files.items()}}
     if fs is not None:
         ff = facts["fields"]
         f_expected = file_total + fs["carried"]
@@ -5123,6 +5211,88 @@ def _run(boundary, levels, report, date, out, previous, area_crs, unit, class_fi
                              cross_ok=not cross, survey_total=survey_total, check_ok=ok_f)
     print_result(tab, res, unit, area_crs, written, previous, levels, time.time() - t0, rep)
     return res
+
+
+# ---------------------------------------------------------------- writing one workbook or the pair
+PARALLEL_PAIR = True        # --language both: the two workbooks are written in two processes where fork exists
+_PAIR_JOB = None            # (job, outs) of the pair being written; read by the forked processes
+
+
+def build_one(job, lang, both=False):
+    """The workbook of one language from the numbers of the run: (workbook, facts). job = the arguments of
+    build_workbook; its meta is copied, so the job can serve the second language unchanged. both = the workbook
+    is one of a pair (the hidden sheet keeps 'languages', so a later report goes on in both)."""
+    tab, levels, unit, area_crs, meta, info, prev_name, pivot, fs = job
+    meta = copy.deepcopy(meta)
+    meta["language"] = lang
+    if both:
+        meta["languages"] = ["en", "th"]
+    return build_workbook(tab, levels, unit, area_crs, meta, info, prev_name, pivot, fs)
+
+
+def write_one(job, lang, out):
+    """Build the workbook of one language and save it in place. Returns (path written, note or None, facts)."""
+    wb, facts = build_one(job, lang)
+    written, note = save_atomic(wb, out)
+    return written, note, facts
+
+
+def _temp_one(job, lang, tmp):
+    """Build the workbook of one language of the pair and save it to its temporary file; returns its facts."""
+    wb, facts = build_one(job, lang, both=True)
+    save_temp(wb, tmp)
+    return facts
+
+
+def _write_forked(lang):
+    """One workbook of the pair, in a forked process (its messages are not printed: the parent prints once)."""
+    job, temps = _PAIR_JOB
+    with open(os.devnull, "w") as quiet, contextlib.redirect_stdout(quiet):
+        return _temp_one(job, lang, temps[lang])
+
+
+def _temps_forked(job, temps):
+    """The two temporary files written at the same time in two forked processes: {lang: facts}, or None when
+    the processes cannot be used (no fork, a process could not start or was killed); then nothing of them is
+    left. An error inside a process (a full disk, no permission ...) is raised as it is, once."""
+    global _PAIR_JOB
+    import multiprocessing as mp
+    if not (PARALLEL_PAIR and sys.platform.startswith("linux") and "fork" in mp.get_all_start_methods()):
+        return None
+    from concurrent.futures import ProcessPoolExecutor
+    from concurrent.futures.process import BrokenProcessPool
+    _PAIR_JOB = (job, temps)
+    try:
+        with ProcessPoolExecutor(2, mp_context=mp.get_context("fork")) as ex:
+            try:
+                futs = {lang: ex.submit(_write_forked, lang) for lang in ("en", "th")}
+            except (OSError, BrokenProcessPool):            # fork itself failed (no memory, too many processes)
+                return None
+            try:
+                return {lang: f.result() for lang, f in futs.items()}
+            except BrokenProcessPool:                       # a process was killed (out of memory ...)
+                for t in temps.values():
+                    remove_temp(t)
+                return None
+    finally:
+        _PAIR_JOB = None
+
+
+def write_pair(job, outs):
+    """The English and the Thai workbook of one run: [(path, note, facts) for en, th]. Both are built from the same
+    tables; only the texts differ. On Linux the two are written at the same time in two forked processes (each
+    gets the tables without copying them); on other systems one after the other. Both are saved to hidden
+    temporary files first and moved into place only when BOTH are complete: after any failure the files of the
+    earlier run are left as they were and no temporary file is left."""
+    temps = {lang: temp_path(outs[lang]) for lang in ("en", "th")}
+    try:
+        facts = _temps_forked(job, temps)
+        if facts is None:
+            facts = {lang: _temp_one(job, lang, temps[lang]) for lang in ("en", "th")}
+        return [swap_in(temps[lang], outs[lang]) + (facts[lang],) for lang in ("en", "th")]
+    finally:
+        for t in temps.values():
+            remove_temp(t)
 
 
 def id_match_key(key):
@@ -5283,7 +5453,10 @@ def print_result(tab, res, unit, area_crs, written, previous, levels, seconds, r
                 (f"  Projection  : {pc.crs_label(area_crs)}",),
                 (f"  Unit        : {unit.text}",),
                 (f"  Reports     : {len(tab.dates)} ({', '.join(dmy(d) for d in tab.dates)})",)]
-    files = [(f"  Workbook : {written}",)]
+    if len(res.get("files") or {}) > 1:
+        files = [(f"  Workbook : {res['files'][k]} ({LANGUAGES[k]})",) for k in ("en", "th")]
+    else:
+        files = [(f"  Workbook : {written}",)]
     if res.get("joined"):
         files.extend(pc.wrap_rows(f"Boundary : {res['joined']} (the boundary files joined into one layer; "
                                   f"use it for the next reports or open it in QGIS)"))
@@ -5344,6 +5517,14 @@ def _xlsx_name_check(a):
     return pc.output_name_check(a)
 
 
+def is_twin(path, previous):
+    """True when path is the other language file of the pair the previous workbook belongs to (x_en / x_th)."""
+    prev = Path(previous).resolve()
+    if not LANG_TAIL.search(prev.stem):
+        return False
+    return Path(path).resolve() in set(p.resolve() for p in language_paths(prev)[1].values()) - {prev}
+
+
 def ask_out(default_dir, default_stem, previous=None, label="7) Output folder"):
     folder, stem = pc.ask_text(label, str(default_dir), _xlsx_out_check)
     stem_def = stem or default_stem
@@ -5359,6 +5540,10 @@ def ask_out(default_dir, default_stem, previous=None, label="7) Output folder"):
             if previous and out.resolve() == Path(previous).resolve():
                 if not pc.ask_yes_no(f"   {out.name} is the workbook of the previous report. Replace it with the "
                                      f"new one (its history is carried over)?", False):
+                    continue
+            elif previous and is_twin(out, previous) and made_by_this_tool(out):
+                if not pc.ask_yes_no(f"   {out.name} is the other file of the previous report "
+                                     f"({Path(previous).name}). Replace it with the new one?", False):
                     continue
             elif made_by_this_tool(out):
                 if not pc.ask_yes_no(f"   {out.name} was made by an earlier run of this tool. Replace it?", True):
@@ -5639,14 +5824,55 @@ def offer_survey(path, layer):
 
 
 def ask_language(label, default=None):
-    """'N) Language of the workbook' (English or Thai); returns 'en' or 'th'."""
-    default = language_code(default, "en")
-    print(f"{label} Language of the workbook: 1) English   2) Thai")
+    """'N) Language of the workbook' (English, Thai or both); returns 'en', 'th' or 'both'."""
+    default = language_choice(default, "en")
+    print(f"{label} Language of the workbook: 1) English   2) Thai   3) Both (two workbooks, English and Thai)")
 
     def check(a):
-        c = language_code(a)
-        return (c, None) if c else (None, "Type 1 (English) or 2 (Thai).")
-    return pc.ask_text("   Choose a number or type the name", "1" if default == "en" else "2", check)
+        c = language_choice(a)
+        return (c, None) if c else (None, "Type 1 (English), 2 (Thai) or 3 (both).")
+    return pc.ask_text("   Choose a number or type the name", {"en": "1", "th": "2", BOTH: "3"}[default], check)
+
+
+def check_pair(out, language, previous, label):
+    """With 'both' the two files <name>_en.xlsx and <name>_th.xlsx are written instead of the name asked for: the
+    same checks as ask_out for each of them (open in Excel, already there). Returns the output name to use (asked
+    again when a file cannot be written or should not be replaced)."""
+    prev = Path(previous).resolve() if previous else None
+    confirmed = {Path(out).resolve()} if Path(out).exists() else set()      # ask_out has asked about it already
+    while language == BOTH:
+        ok = True
+        for o in language_paths(out)[1].values():
+            lock = excel_lock(o)
+            if lock:
+                print(f"   {o.name} is open in another program ({lock}). Close it in Excel or choose another name.")
+                ok = False
+            elif o.exists() and o.resolve() not in confirmed:
+                if prev and o.resolve() == prev:
+                    ok = pc.ask_yes_no(f"   {o.name} is the workbook of the previous report. Replace it with the "
+                                       f"new one (its history is carried over)?", False)
+                elif prev and is_twin(o, prev) and made_by_this_tool(o):
+                    ok = pc.ask_yes_no(f"   {o.name} is the other file of the previous report ({prev.name}). Replace "
+                                       f"it with the new one?", False)
+                elif made_by_this_tool(o):
+                    ok = pc.ask_yes_no(f"   {o.name} was made by an earlier run of this tool. Replace it?", True)
+                else:
+                    ok = pc.ask_yes_no(f"   {o.name} already exists. Overwrite?", False)
+            if not ok:
+                break
+        if ok:
+            break
+        out = ask_out(out.parent, out.stem, previous, label=label)
+        confirmed = {Path(out).resolve()} if Path(out).exists() else set()
+    return out
+
+
+def out_text(out, language):
+    """The output as the answers list shows it: one file, or the two files of 'both'."""
+    if language != BOTH:
+        return str(out)
+    en, th = language_paths(out)[1].values()
+    return f"{en}\n                and {th.name}"
 
 
 def interactive(defaults):
@@ -5829,7 +6055,8 @@ def interactive(defaults):
     else:
         out = ask_out(report.parent, report.stem + "_stats", previous)
     language = ask_language("8)", defaults.get("language") if edit else
-                            ((prev_meta or {}).get("language") or defaults.get("language")))
+                            default_choice(defaults.get("language"), prev_meta))
+    out = check_pair(out, language, previous, "7) Output folder")
     print("\nYour answers:")
     bl = f" (layer {b_layer})" if b_layer and pc.layer_kw(b_paths[0] if plan is not None else boundary) else ""
     rl = f" (layer {r_layer})" if pc.layer_kw(report) else ""
@@ -5854,8 +6081,8 @@ def interactive(defaults):
                  else "; columns as in the previous workbook)"))
     print(f"  projection  : {utm.name} (EPSG:{utm.to_epsg()})")
     print(f"  unit        : {unit.text}")
-    print(f"  output      : {out}")
-    print(f"  language    : {LANGUAGES[language]}")
+    print(f"  output      : {out_text(out, language)}")
+    print(f"  language    : {CHOICE_TEXT[language]}")
     choice = pc.ask_start()
     if choice == "cancel":
         print("Cancelled.")
@@ -6100,7 +6327,8 @@ def next_report(last):
     print(f"  levels      : {lv_text}")
     print(f"  projection  : {pc.crs_label(crs)}")
     print(f"  unit        : {unit.text}")
-    print(f"  language    : {LANGUAGES[language_code(meta.get('language'), 'en')]}")
+    print("  language    : " + (CHOICE_TEXT[BOTH] if meta.get("languages") else
+                                   LANGUAGES[language_code(meta.get("language"), "en")]))
     pf = meta.get("fields")
     if pf:
         print(f"  fields      : {pf.get('path')} (id column{'s' if len(id_list(pf.get('id'))) > 1 else ''} "
@@ -6160,14 +6388,15 @@ def next_report(last):
             out = ask_out(Path(given["out"]).parent, Path(given["out"]).stem, prev, label="3) Output folder")
         else:
             out = ask_out(report.parent, report.stem + "_stats", prev, label="3) Output folder")
-        language = ask_language("4)", given.get("language") or meta.get("language"))
+        language = ask_language("4)", given.get("language") or default_choice(last.get("language"), meta))
+        out = check_pair(out, language, prev, "3) Output folder")
         print("\nYour answers:")
         print(f"  report      : {report}\n  class field : {class_field}\n  report date : {dmy(date)}")
         for c, name in class_names.items():
             print(f"  class {c:<6}: " + (f"named '{name}'" if name != c else "keeps its code as the name"))
         print(f"  previous    : {prev}")
-        print(f"  output      : {out}")
-        print(f"  language    : {LANGUAGES[language]}")
+        print(f"  output      : {out_text(out, language)}")
+        print(f"  language    : {CHOICE_TEXT[language]}")
         print(f"  from the previous workbook: boundary {boundary.name}, levels {lv_text}, {unit.text}, "
               f"{pc.crs_label(crs)}" + (f", field survey {Path(fset['fields']).name}" if fset else ""))
         choice = pc.ask_start()
@@ -6198,6 +6427,8 @@ def describe_last(last):
     if last.get("fields"):
         print(f"  fields      : {last['fields']}")
     print(f"  output      : {last['out']}")
+    if last.get("outs"):
+        print(f"                and {Path(last['outs']['th']).name}")
     print(f"  status      : {state}, started {last.get('started', '?')}")
     print("Its answers are the defaults below; for the next report give its workbook as the previous one.\n")
 
@@ -6283,16 +6514,18 @@ def main(argv=None):
                     "found by the tool when it is clear)")
     ap.add_argument("--field-columns", default=None, help="columns of the field survey layer carried into the sheet, "
                     "comma separated (default: every column with values, without GIS leftovers)")
-    ap.add_argument("--language", default=None, help="language of the workbook: en (English) or th (Thai) (default: "
-                    "English; with --previous: the previous workbook's language)")
+    ap.add_argument("--language", default=None, help="language of the workbook: en (English), th (Thai) or both "
+                    "(two workbooks from one run: <out>_en.xlsx and <out>_th.xlsx; an --out already ending in _en or "
+                    "_th is not doubled) (default: English; with --previous: the previous workbook's language, both "
+                    "when it was written as one of a pair)")
     ap.add_argument("--decimals", default=None, help=f"decimals shown for every area in the workbook, 0 to "
                     f"{MAX_DECIMALS} (default: {AREA_DECIMALS}; with --previous: as in the previous workbook). Only the "
                     f"display: the cells hold the exact values")
     ap.add_argument("--workers", type=int, default=None, help="threads (default: all cores)")
     ap.add_argument("--ask", action="store_true", help="question-and-answer mode")
     a = ap.parse_args(argv)
-    if a.language is not None and language_code(a.language) is None:
-        ap.error(f"--language: use en (English) or th (Thai), not {a.language!r}")
+    if a.language is not None and language_choice(a.language) is None:
+        ap.error(f"--language: use en (English), th (Thai) or both, not {a.language!r}")
     if a.decimals is not None:
         try:
             check_decimals(a.decimals)
