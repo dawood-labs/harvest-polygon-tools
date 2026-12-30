@@ -387,8 +387,9 @@ def test_report_overlaps_inside_a_field_are_warned(tmp_path):
     extra = [B(0, 0, 300, 300)]                                   # the whole of FA once more, over its squares
     rp = report(tmp_path / "r.gpkg", crops + extra, harvest_classes(crops, step_rule(400)) + [81])
     res, txt, out = run(tmp_path, bp, ["region", "block"], rp, DATES[0], "s.xlsx", fields=fp)
-    assert "1 field of the field survey holds more crop in this report than their own area (e.g. FA)" in \
-        " ".join(txt.split())
+    flat = " ".join(txt.split())                                  # counted once: no field holds more than its area
+    assert "FIXED: polygons of the report overlap each other" in flat and "more crop in this report" not in flat
+    assert res["fields"]["too_much"] == 0 and res["fields"]["check_ok"]
 
 
 # ---------------------------------------------------------------- nothing changes without a field survey
@@ -404,7 +405,18 @@ def sheet_cells(path):
     return out
 
 
+def table_numbers(path):
+    """What the reader sees in the table: titles, row names, areas (2 decimals) and shares. The version before the
+    field sheet wrote typed numbers, titles in other words and an empty cell for no share; today's cells are formulas."""
+    ws = openpyxl.load_workbook(path, data_only=True)["Stats"]
+    rows = list(ws.iter_rows(min_row=3, values_only=True))
+    return [[round(v, 6) if isinstance(v, (int, float)) else (v or None) for v in r] for r in rows]
+
+
 def test_without_fields_the_workbook_is_as_before(tmp_path):
+    """Protects: a season without a field survey is not touched by the field sheet. The numbers of the table and the
+    stored history equal those of the version before it (the look of the workbook has been changed on purpose since:
+    formulas, languages, 2 decimals), and a field survey changes nothing on the other sheets."""
     repo = Path(hs.__file__).resolve().parent
     try:
         src = subprocess.run(["git", "-C", str(repo), "show", f"{PRE_FEATURE}:harvest_stats_excel.py"],
@@ -428,7 +440,9 @@ def test_without_fields_the_workbook_is_as_before(tmp_path):
         new_out, old_out = tmp_path / "new" / f"s{k}.xlsx", tmp_path / "old_out" / f"s{k}.xlsx"
         quiet(hs.run, bp, lv, rp, DATES[k], new_out, prev_new, utm="EPSG:32631", workers=2)
         quiet(old.run, bp, lv, rp, DATES[k], old_out, prev_old, utm="EPSG:32631", workers=2)
-        assert sheet_cells(new_out) == sheet_cells(old_out)
+        assert table_numbers(new_out) == table_numbers(old_out)
+        new_rows, old_rows = ([r for r in sheet_cells(x)[hs.DATA_SHEET] if r[0] == "v"] for x in (new_out, old_out))
+        assert new_rows == old_rows and hs.FIELD_SHEET not in openpyxl.load_workbook(new_out).sheetnames
         prev_new, prev_old = new_out, old_out
     # ... and with a field survey, every other sheet is the same as without it
     fp = field_layer(tmp_path / "fields.gpkg")
@@ -453,10 +467,10 @@ def test_field_status_rule_edges():
     assert hs.field_status(T([(10, 9.95)]), None, eps)[0] == "Harvested"                        # 99.5 % -> 100
     assert hs.field_status(T([(10, 9.94)]), None, eps)[0] == "Being Harvested"
     assert hs.field_status(T([(0.0001, 0.0)]), None, eps)[0] == "No Sugarcane Detected"
-    # the harvest went down after it was complete: the status, start and completion still agree
+    # a report with less harvest than before: harvested stays harvested, so the first dates stay
     d = [dt.date.fromisoformat(x) for x in DATES]
-    assert hs.field_status(T([(10, 10), (10, 9), (10, 10)]), None, eps) == ("Harvested", d[0], d[2])
-    assert hs.field_status(T([(10, 5), (10, 0), (10, 2)]), None, eps) == ("Being Harvested", d[2], None)
+    assert hs.field_status(T([(10, 10), (10, 9), (10, 10)]), None, eps) == ("Harvested", d[0], d[0])
+    assert hs.field_status(T([(10, 5), (10, 0), (10, 2)]), None, eps) == ("Being Harvested", d[0], None)
 
 
 # ---------------------------------------------------------------- cases found in review
@@ -505,6 +519,7 @@ def test_late_start_with_an_incremental_report_is_refused(tmp_path):
     fp = field_layer(tmp_path / "fields.gpkg")
     rps = reports(tmp_path, incremental=True)
     _, _, o1 = run(tmp_path, bp, ["region", "block"], rps[0], DATES[0], "s1.xlsx")
+    rps[0].unlink()                              # (with the layer of the first report the tool counts the fields itself)
     with pytest.raises(hs.UserError, match="the previous workbook has no field data and this report is incremental"):
         run(tmp_path, bp, ["region", "block"], rps[1], DATES[1], "s2.xlsx", o1, fields=fp)
 

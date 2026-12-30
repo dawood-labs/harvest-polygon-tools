@@ -272,7 +272,7 @@ def test_plan_layout_budgets():
     bpc = pc.plan_bpc(17, "container")
     seen = {}
     for b in (0.5, 1, 2, 4, 8):
-        p, t, tile, total = pc.plan_layout(6835, 6775, b * gb, 12, bpc)
+        p, t, tile, total = pc.plan_layout(7000, 7000, b * gb, 12, bpc)
         assert p * t >= total and total == 12, (b, p, t, total)
         assert p == 1 or p * pc.WORKER_BASE_BYTES + total * pc.thread_task_bytes(tile, bpc) <= b * gb
         seen[b] = (p, t)

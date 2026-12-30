@@ -166,12 +166,19 @@ def quiet(fn, *a, **kw):
     return r, buf.getvalue()
 
 
+def whole_run(*a, **kw):
+    """hs.run and the last line, as main() does it."""
+    res = hs.run(*a, **kw)
+    hs.pc.end_run(*hs.result_problems(res))
+    return res
+
+
 def run(tmp, bpath, levels, rpath, date, name, previous=None, titles=None, **kw):
     lv = [{"field": f, "title": t} for f, t in zip(levels, titles or levels)]
     out = Path(tmp) / name
     kw.setdefault("utm", "EPSG:32631")
     kw.setdefault("workers", 2)
-    res, txt = quiet(hs.run, bpath, lv, rpath, date, out, previous, **kw)
+    res, txt = quiet(whole_run, bpath, lv, rpath, date, out, previous, **kw)
     return res, txt, out
 
 
@@ -290,14 +297,13 @@ def test_other_code_is_remaining_with_its_own_column(tmp_path):
     assert "of which code 282 (counted as remaining)" in txt2
     res3, _, o3 = run(tmp_path, bp, ["region", "block"], r3, "2026-01-25", "s3.xlsx", o2)
     header3, rows3, wb3 = stats_table(o3)
-    assert "282 on 15-01-2026" in header3
-    assert not any(str(h).startswith("282") and "25-01-2026" in str(h) for h in header3)
-    assert close(rows3[-1][header3.index("282 on 15-01-2026")], want, 1e-6)
+    assert not any(str(h).startswith("282") for h in header3)              # a column only for the latest report ...
     _, values = hidden(o3)
+    assert close(sum(v["2026-01-15"].get("282", 0.0) for v in values.values()), want, 1e-6)         # ... the number is kept
     ref3, ref3_out = reference(bp, ["region", "block"], r3)
     assert_matches(values, "2026-01-25", ref3, ref3_out)
-    pv3 = wb3["Pivot"]                                   # the code's column is ticked in the pivot too
-    assert "Sum of 282 on 15-01-2026" in [c.value for c in pv3[hs.PIVOT_TOP]]
+    pivot2, pivot3 = ([c.value for c in w["Pivot"][hs.PIVOT_TOP]] for w in (openpyxl.load_workbook(o2), wb3))
+    assert "Sum of 282 on 15-01-2026" in pivot2 and "Sum of 282 on 15-01-2026" not in pivot3    # the pivot has the same columns
 
 
 def test_class_names_for_other_codes(tmp_path, monkeypatch):
@@ -329,11 +335,11 @@ def test_class_names_for_other_codes(tmp_path, monkeypatch):
     assert hs.code_label("282", hs.merge_labels(meta.get("labels"), renamed)) == "Cloud"
     _, _, o2 = run(tmp_path, bp, ["region", "block"], r2, "2026-01-15", "s2.xlsx", o1)
     h2, _, _ = stats_table(o2)
-    assert "Cloud on 05-01-2026" in h2 and "Cloud on 15-01-2026" in h2
+    assert "Cloud on 05-01-2026" not in h2 and "Cloud on 15-01-2026" in h2
     # the same code as the name: the plain header
     _, _, o2b = run(tmp_path, bp, ["region", "block"], r2, "2026-01-15", "s2b.xlsx", o1, class_names={"282": "282"})
     h2b, _, _ = stats_table(o2b)
-    assert "282 on 15-01-2026" in h2b and "Cloud on 05-01-2026" in h2b
+    assert "282 on 15-01-2026" in h2b and "Cloud on 05-01-2026" not in h2b
 
 
 def typed(monkeypatch, answers):
@@ -387,7 +393,7 @@ def test_question_mode_first_report_then_only_the_new_report(tmp_path, monkeypat
     text3 = capsys.readouterr().out
     assert list(left) == [] and "That report is already in the workbook" in text3 and "Name for class" not in text3
     h3, _, _ = stats_table(tmp_path / "three.xlsx")
-    assert "Cloud on 15-01-2026" in h3 and "Crop Harvested on 25-01-2026" in h3
+    assert "Cloud on 15-01-2026" not in h3 and "Crop Harvested on 25-01-2026" in h3
     # 'n' at the first question gives the full questions back
     typed(monkeypatch, ["n"])
     assert hs.next_report(hs.load_last_run()) is None
@@ -526,20 +532,25 @@ def test_levels_ask_nothing_with_one_possible_answer(monkeypatch, capsys):
     assert "the only field" not in capsys.readouterr().out
 
 
-def test_negative_period_written_and_warned(tmp_path):
+def test_less_harvest_than_before_shows_zero_and_is_warned(tmp_path):
     bp = boundary(tmp_path / "b.gpkg")
     crops = crop_squares()
     r1 = report(tmp_path / "r1.gpkg", crops, harvest_classes(crops, step_rule(900)))
     r2 = report(tmp_path / "r2.gpkg", crops, harvest_classes(crops, step_rule(600)))    # harvest went DOWN
     _, _, o1 = run(tmp_path, bp, ["region"], r1, "2026-01-05", "s1.xlsx")
     res, txt, o2 = run(tmp_path, bp, ["region"], r2, "2026-01-15", "s2.xlsx", o1)
-    assert "WARNING: the harvested area went DOWN" in txt and "North on 15-01-2026" in txt
+    assert "less harvest than before" in txt and "North 6" in txt and wb_names(o2) == wb_names(o1)
     header, rows, wb = stats_table(o2)
     c = header.index("Crop Harvested on 15-01-2026")
-    assert rows[0][c] < 0 and rows[-1][c] < 0
-    cell = wb["Stats"].cell(row=3, column=c + 1)
-    assert cell.fill.start_color.rgb.endswith(hs.C_NEG_FILL)
+    assert all(r[c] == 0 for r in rows)
+    before = stats_table(o1)[1]
+    k = header.index("Total Harvested Crop (15-01-2026)")
+    assert all(close(r[k], b[2], 1e-9) for r, b in zip(rows, before))                  # the earlier harvest is kept
     assert res["warnings"]
+
+
+def wb_names(path):
+    return openpyxl.load_workbook(path, read_only=True).sheetnames
 
 
 def rep_units(bp):
@@ -626,11 +637,10 @@ def test_unit_projection_and_levels_must_match(tmp_path):
     r1 = report(tmp_path / "r1.gpkg", crops, harvest_classes(crops, step_rule(400)))
     r2 = report(tmp_path / "r2.gpkg", crops, harvest_classes(crops, step_rule(800)))
     _, _, o1 = run(tmp_path, bp, ["region", "block"], r1, "2026-01-05", "s1.xlsx")
-    with pytest.raises(pc.UserError, match="unit must stay the same"):
-        run(tmp_path, bp, ["region", "block"], r2, "2026-01-15", "s2.xlsx", o1, unit="hectares")
-    with pytest.raises(pc.UserError, match="projection must stay the same"):
-        run(tmp_path, bp, ["region", "block"], r2, "2026-01-15", "s2.xlsx", o1, utm="EPSG:32632",
-            allow_non_utm=True)
+    _, txt, _ = run(tmp_path, bp, ["region", "block"], r2, "2026-01-15", "u2.xlsx", o1, unit="hectares")
+    assert "FIXED: the previous workbook is in acres, this run in hectares" in txt
+    _, txt, _ = run(tmp_path, bp, ["region", "block"], r2, "2026-01-15", "p2.xlsx", o1, utm="EPSG:32632")
+    assert "FIXED: the season uses" in txt
     with pytest.raises(pc.UserError, match="levels must stay the same"):
         run(tmp_path, bp, ["block", "region"], r2, "2026-01-15", "s2.xlsx", o1)
     with pytest.raises(pc.UserError, match="levels must stay the same"):
@@ -695,10 +705,11 @@ def test_incremental_reports_give_the_same_table_as_cumulative_ones(tmp_path, mo
     # the kind can be forced, and a wrong forced kind shows up as the old negative period
     _, txt, _ = run(tmp_path, bp, ["region", "block"], inc[1], dates[1], "forced.xlsx", tmp_path / "inc0.xlsx",
                     report_kind="cumulative")
-    assert "went DOWN" in txt or "total crop area changed" in txt
+    assert "less harvest than before" in txt or "total crop area changed" in txt
     # an area that fits neither the whole crop nor the remaining cane, nearer to the remaining: the tool asks
     part = [k for k, c in enumerate(classes[0]) if c == 81][::2]
     odd = report(tmp_path / "odd.gpkg", [crops[k] for k in part], [classes[1][k] for k in part])
+    inc[0].unlink()                              # (with the layer before, the land harvested there tells the kind)
     with pytest.raises(pc.UserError, match="--report-kind cumulative or --report-kind incremental"):
         run(tmp_path, bp, ["region", "block"], odd, dates[1], "odd.xlsx", tmp_path / "inc0.xlsx")
     # detection row by row: each row with harvest before votes with its harvested area
@@ -758,7 +769,7 @@ def test_edited_visible_sheet_still_read_and_rename_kept(tmp_path):
     wb.save(edited)
     res, txt, o2 = run(tmp_path, bp, ["region", "block"], r2, "2026-01-15", "s2.xlsx", edited)
     header, rows, _ = stats_table(o2)
-    assert "Burnt on 05-01-2026" in header and "Burnt on 15-01-2026" in header
+    assert "Burnt on 05-01-2026" not in header and "Burnt on 15-01-2026" in header
     assert "column title 'Burnt on 05-01-2026'" in txt
     _, v1 = hidden(o1)
     _, v2 = hidden(o2)
@@ -776,7 +787,7 @@ def test_missing_or_damaged_hidden_sheet(tmp_path):
     del wb[hs.DATA_SHEET]
     gone = tmp_path / "gone.xlsx"
     wb.save(gone)
-    with pytest.raises(pc.UserError, match="not written by this tool or its hidden data sheet was removed"):
+    with pytest.raises(pc.UserError, match="Probably the right one: s1.xlsx"):             # named, not used
         run(tmp_path, bp, ["region"], r2, "2026-01-15", "s2.xlsx", gone)
     wb = openpyxl.load_workbook(o1)
     ws = wb[hs.DATA_SHEET]
@@ -976,8 +987,6 @@ def test_key_findings_say_what_the_numbers_mean():
     stopped = dash_res(period=[400.0, 300.0, 0.0])
     assert hs.forecast(stopped) is None
     assert "No harvest was measured in the latest period" in " ".join(hs.key_findings(stopped))
-    back = hs.key_findings(dash_res(period=[400.0, 350.0, -50.0]))
-    assert any(t.startswith("Check: the harvested area went down in 1 period") for t in back)
     full = dash_res()
     full.update(harvested=1500.0, remaining=0.0, by_level1=[("North", 1000.0, 0.0, 1000.0), ("South", 500.0, 0.0, 500.0)])
     assert hs.key_findings(full)[0].startswith("Harvest is complete") and hs.forecast(full) is None
@@ -1188,13 +1197,14 @@ def test_last_run_record_and_state_folder(tmp_path, _state_dir):
     assert rec["out"].endswith("s.xlsx") and rec["unit"] == "acres"
 
 
-def test_output_open_in_excel_stops_early(tmp_path):
+def test_output_open_in_excel_is_written_beside(tmp_path):
     bp = boundary(tmp_path / "b.gpkg")
     crops = crop_squares()
     rp = report(tmp_path / "r.gpkg", crops, harvest_classes(crops, step_rule(700)))
     (tmp_path / "~$s.xlsx").write_bytes(b"x")
-    with pytest.raises(pc.UserError, match="is open in another program"):
-        run(tmp_path, bp, ["region"], rp, "2026-01-10", "s.xlsx")
+    _, txt, _ = run(tmp_path, bp, ["region"], rp, "2026-01-10", "s.xlsx")
+    assert "FIXED: the output s.xlsx is open in Excel" in txt
+    assert not (tmp_path / "s.xlsx").exists() and len(list(tmp_path.glob("s_new_*.xlsx"))) == 1
 
 
 # ---------------------------------------------------------------- new places, names and codes (not the test data's habits)
@@ -1255,18 +1265,20 @@ def test_copies_and_overlaps_inside_the_report(tmp_path):
     assert "exact copies of polygons with the same class" in txt and "counted once" in txt
     for a, b in zip(base, stats_table(o1)[1]):
         assert a[:2] == b[:2] and all(close(x, y, 1e-9) for x, y in zip(a[2:], b[2:]) if x is not None)
-    # a copy with the other class, and a polygon shifted over its neighbours: warned, numbers left as they are
+    # a copy with the other class, and a polygon shifted over its neighbours: every place is counted once
     flipped = [81 if c == 82 else 82 for c in classes[:5]]
-    _, txt, _ = run(tmp_path, bp, ["region", "block"],
-                    report(tmp_path / "r2.gpkg", list(crops) + list(crops[:5]), list(classes) + flipped),
-                    "2026-01-10", "r2.xlsx")
-    assert "same polygon twice with DIFFERENT classes" in txt
+    res, txt, _ = run(tmp_path, bp, ["region", "block"],
+                      report(tmp_path / "r2.gpkg", list(crops) + list(crops[:5]), list(classes) + flipped),
+                      "2026-01-10", "r2.xlsx")
+    assert "of two classes, counted as remaining cane (81) before harvested (82)" in txt
+    assert close(res["table_total"], sum(g.area for g in crops) / ACRE)
     moved = [shapely.affinity.translate(g, 40, 0) for g in crops[:20]]
-    _, txt, _ = run(tmp_path, bp, ["region", "block"],
-                    report(tmp_path / "r3.gpkg", list(crops) + moved, list(classes) + list(classes[:20])),
-                    "2026-01-10", "r3.xlsx")
-    assert "polygons of the report overlap each other: at least" in " ".join(txt.split())
-    assert "overlap each other: at least" not in " ".join(run(tmp_path, bp, ["region", "block"], tmp_path / "r0.gpkg",
+    res, txt, _ = run(tmp_path, bp, ["region", "block"],
+                      report(tmp_path / "r3.gpkg", list(crops) + moved, list(classes) + list(classes[:20])),
+                      "2026-01-10", "r3.xlsx")
+    assert "polygons of the report overlap each other" in " ".join(txt.split())
+    assert close(res["table_total"], shapely.union_all(list(crops) + moved).area / ACRE)
+    assert "overlap each other" not in " ".join(run(tmp_path, bp, ["region", "block"], tmp_path / "r0.gpkg",
                                                                "2026-01-10", "again.xlsx")[1].split())
 
 
@@ -1282,8 +1294,14 @@ def test_inputs_from_other_places_or_without_real_coordinates(tmp_path):
     feats = [{"type": "Feature", "properties": {"predicted": int(c)}, "geometry": shapely.geometry.mapping(g)}
              for g, c in zip(crops[:30], classes[:30])]
     gj.write_text(json.dumps({"type": "FeatureCollection", "features": feats}))
+    _, txt, _ = run(tmp_path, bp, ["region", "block"], gj, "2026-01-10", "gj.xlsx")      # fits the boundary only one way
+    assert "FIXED: the report metres.geojson has a wrong coordinate system" in txt
+    # ... but coordinates that fit no other input still stop, with the reason
+    for f in feats:
+        f["geometry"] = shapely.geometry.mapping(shapely.affinity.translate(shapely.geometry.shape(f["geometry"]), 0, 2e6))
+    gj.write_text(json.dumps({"type": "FeatureCollection", "features": feats}))
     with pytest.raises(hs.UserError, match="its coordinates are not degrees"):
-        run(tmp_path, bp, ["region", "block"], gj, "2026-01-10", "gj.xlsx")
+        run(tmp_path, bp, ["region", "block"], gj, "2026-01-10", "gj2.xlsx")
     pc.check_degrees("layer", "ok.shp", "EPSG:4326", (68.1, 25.2, 68.9, 25.9))          # real degrees: silent
     pc.check_degrees("layer", "ok.shp", "EPSG:32642", (400000, 2800000, 450000, 2850000))   # metres in a metre CRS
     # an empty report, and levels typed in different cases
@@ -1296,17 +1314,22 @@ def test_inputs_from_other_places_or_without_real_coordinates(tmp_path):
     assert [r[0] for r in stats_table(oo)[1]] == ["North", "South", "Totals"]
 
 
-def test_two_layers_of_one_file_are_refused(tmp_path):
+def test_two_layers_of_one_file(tmp_path):
     import geopandas as gpd
     crops = crop_squares()
     f = tmp_path / "all.gpkg"
     gpd.GeoDataFrame({"region": LEVEL1, "block": LEVEL2}, geometry=UNIT_BOXES, crs=CRS).to_file(f, layer="units", driver="GPKG")
     gpd.GeoDataFrame({"predicted": harvest_classes(crops, step_rule(700))}, geometry=list(crops), crs=CRS).to_file(
         f, layer="report", driver="GPKG")
-    with pytest.raises(hs.UserError, match="is given twice"):
-        hs.run(f, [{"field": "region", "title": "region"}], f, "2026-01-10", tmp_path / "x.xlsx",
-               boundary_layer="units", report_layer="report", utm="EPSG:32631")
-
+    kw = dict(boundary_layer="units", report_layer="report")
+    _, txt, got = run(tmp_path, f, ["region"], f, "2026-01-10", "x.xlsx", **kw)
+    assert "FIXED: the boundary and the report are two layers of one file" in txt
+    _, _, want = run(tmp_path, boundary(tmp_path / "b.gpkg"), ["region"], report(
+        tmp_path / "r.gpkg", crops, harvest_classes(crops, step_rule(700))), "2026-01-10", "y.xlsx")
+    assert stats_table(got)[:2] == stats_table(want)[:2]
+    assert hidden(got)[0]["reports"][0]["file"]["path"] == str(f.resolve())          # the file as given, not the copy
+    with pytest.raises(hs.UserError):                                                # one layer cannot be both
+        run(tmp_path, f, ["region"], f, "2026-01-10", "z.xlsx", boundary_layer="units", report_layer="units")
 
 
 def test_stacked_boundary_layers_work_or_are_refused(tmp_path):

@@ -15,7 +15,7 @@ Inputs
              exact name at every level, and land inside a bigger unit but in no smaller unit is a row too.
              The joined layer is saved as <output name>_boundary_levels.gpkg.
   REPORT   : one harvest report (polygons with a class field, `predicted` by default): 81 = remaining
-             cane, 82 = harvested, any other code is kept as its own column and counted as remaining.
+             cane, 82 = harvested, any other code counts as remaining and has its own column for the latest report.
              A report after the first one may be CUMULATIVE (it covers the whole crop again; its 82 is
              everything harvested so far) or INCREMENTAL (it covers only the cane that was remaining in the
              report before; its 82 is the harvest since then). The tool tells them apart by the area.
@@ -47,6 +47,7 @@ Run without arguments (or with --ask) for questions; every answer is also a flag
     python harvest_stats_excel.py --boundary units.shp --levels FIELD1,FIELD2 --report report.shp
     python harvest_stats_excel.py --boundary region.shp district.shp (or a folder) --report report.shp
         [--level-titles "Title 1,Title 2"] [--date 2026-01-12] [--previous last_stats.xlsx]
+        [--earlier-reports-complete]
         [--class-field predicted] [--unit acres|hectares|rai|m2|km2] [--utm 47N | EPSG:32647]
         [--allow-non-utm] [--out stats.xlsx] [--no-pivot] [--boundary-layer NAME] [--report-layer NAME]
         [--fields survey.shp] [--fields-layer NAME] [--field-id COLUMN | GROUP,ID] [--field-columns a,b,c]
@@ -54,16 +55,22 @@ Run without arguments (or with --ask) for questions; every answer is also a flag
     python harvest_stats_excel.py --boundary survey.shp --fields survey.shp --report report.shp
 """
 import argparse
+import bisect
 import contextlib
 import copy
 import datetime as dt
+import gc
 import hashlib
+import io
+import itertools
 import json
 import functools
 import math
 import os
 import re
+import shutil
 import sys
+import tempfile
 import threading
 import time
 import unicodedata
@@ -106,15 +113,28 @@ from openpyxl.styles import Alignment, Border, Font, PatternFill, Side  # noqa: 
 from openpyxl.utils import get_column_letter  # noqa: E402
 
 UserError = pc.UserError
+VERSION = 18                            # the three scripts of a folder carry the same number (say_version)
 TOOL = "harvest_stats_excel"
 FORMAT_VERSION = 1
 DATA_SHEET = "_harvest_stats_data"
-REMAIN, HARVEST = "81", "82"
+REMAIN, HARVEST, CLOUD = "81", "82", "232"
 OUTSIDE = "(outside the boundary)"
 NO_VALUE = "(no value)"
 OUTSIDE_KEY = "__outside__"           # key of the outside row in the hidden data
 MIN_OUTSIDE = 0.001                    # outside crop above this (in the unit) gets its own row
 TOTAL_TOL_REL, TOTAL_TOL_ABS = 1e-4, 0.01    # 0.01 % and 0.01 of the unit: change of a row's total crop
+OUTSIDE_WARN = 0.05                    # crop outside every boundary unit: a WARNING above this share
+PLACEHOLDER_SHARE, PLACEHOLDER_UNITS = 0.5, 10     # one unit with more than half of a level of more than 10 units
+NEAR_OTHER = 5                         # a changed layer that is so many times nearer to another report is probably that one
+NEAR_OWN = 0.05                        # ... and one within this share of its own stored class totals is still that report
+CLASS_FIELDS = pc.CLASS_FIELDS
+CENTRE_M = 2.0                         # a unit lies where it lay when its centre point (kept to 1 m) moved less than this
+EDGE_M = 250.0                         # a longer edge of a boundary in degrees gets points in between (drawn_edges)
+OTHER_REPORT = 0.05                    # an earlier layer whose area is this far from the stored one is another report
+SEARCH_FILES, SEARCH_SECONDS = 60, 20.0            # workbooks looked at in a folder: at most this many / this long
+SEASON_GAP_DAYS = 120                  # more days between two reports: probably two seasons
+SEASON_OFF_DAYS = 240                  # more days without any report: surely two seasons (no harvest pauses for 8 months)
+SEASON_YEAR_DAYS = 330                 # a pause (SEASON_GAP_DAYS) and this long after the first report: the next year's harvest
 CHECK_TOL_REL = 1e-4                   # grand total of the table vs the report: OK within 0.01 %
 HOME_DIR = ".harvest_stats_excel"
 NOT_OURS = ("this workbook was not written by this tool or its hidden data sheet was removed")
@@ -310,6 +330,8 @@ TEXTS = {
                    "ตามอัตราของงวดล่าสุด พืชคงเหลือจะเก็บเกี่ยวเสร็จในประมาณ {days} ราววันที่ {d} (เป็นการประมาณ ไม่ใช่แผน)"),
     "k_stopped": ("No harvest was measured in the latest period, so no finish date can be estimated.",
                   "ไม่พบการเก็บเกี่ยวในงวดล่าสุด จึงประมาณวันที่เก็บเกี่ยวเสร็จไม่ได้"),
+    "k_almost": ("Almost nothing was harvested in the latest period, so no finish date can be estimated.",
+                 "ในงวดล่าสุดแทบไม่มีการเก็บเกี่ยว จึงประมาณวันที่เก็บเกี่ยวเสร็จไม่ได้"),
     "k_where": ("Where the work is left: {names} {hold} {s} % of the remaining crop ({v} {u}).",
                 "งานที่เหลือ: {names} มีพืชคงเหลือ {s} % ของพื้นที่คงเหลือทั้งหมด ({v} {u})"),
     "k_best": ("Most advanced {t1}: {a} ({pa} harvested). Least advanced: {b} ({pb}).",
@@ -318,8 +340,6 @@ TEXTS = {
                  "จาก {t} ที่มีพืช {n} หน่วย มี {done} หน่วยที่เก็บเกี่ยวแล้วอย่างน้อย 95 % และ {low} หน่วยที่เก็บเกี่ยวต่ำกว่า 50 %"),
     "k_other": ("The remaining crop includes {v} {u} of class {codes} (counted as not harvested).",
                 "พืชคงเหลือรวมพื้นที่ {v} {u} ของคลาส {codes} (นับเป็นยังไม่เก็บเกี่ยว)"),
-    "k_negative": ("Check: the harvested area went down in {n} (red cells on '{st}'); harvested crop cannot come back.",
-                   "ตรวจสอบ: พื้นที่ที่เก็บเกี่ยวแล้วลดลงใน {n} (เซลล์สีแดงในชีต '{st}') พืชที่เก็บเกี่ยวแล้วไม่สามารถกลับมาได้"),
     # 'Chart data'
     "cd_note": ("Numbers behind the Dashboard charts (areas in {u}). Written by the tool; edit the {st} sheet, not "
                 "this one.", "ตัวเลขของกราฟในแดชบอร์ด (พื้นที่เป็น{u}) เขียนโดยเครื่องมือ แก้ไขที่ชีต {st} ไม่ใช่ชีตนี้"),
@@ -453,8 +473,33 @@ def sheet_name(key):
 
 
 def warn(msgs, text):
-    print(f"WARNING: {text}")
-    msgs.append(text)
+    pc.warn(text, once=True)
+    if text not in msgs:
+        msgs.append(text)
+
+
+class WarningTap:
+    """The screen during a run; every line that starts with 'WARNING:' is also added to `warns`, whichever part of
+    the tools printed it, so the number of warnings in the result is the number of lines above it."""
+
+    def __init__(self, stream, warns):
+        self._stream, self._warns, self._line = stream, warns, ""
+
+    def write(self, text):
+        self._line += text
+        *done, self._line = self._line.split("\n")
+        for line in done:
+            if line.startswith("WARNING: ") and line[9:] not in self._warns:
+                self._warns.append(line[9:])
+        return self._stream.write(text)
+
+    def __getattr__(self, name):
+        return getattr(self._stream, name)
+
+
+class NoHistory(UserError):
+    """The previous workbook holds no usable history (the file is gone or damaged, or its hidden sheet is lost)."""
+    other = None                   # another workbook of the season that is probably meant (recover_previous)
 
 
 # ---------------------------------------------------------------- values, names, dates
@@ -491,6 +536,41 @@ def code_text(v):
     return str(v)
 
 
+def class_code(v):
+    """The class of a report polygon as text: like code_text, and the known words (Harvested, Remaining cane, Cloud,
+    in any case, also with the code beside them: '82 - Harvested') give their codes 82, 81, 232 (pc.class_code)."""
+    t = code_text(v)
+    c = pc.class_code(t)
+    return t if c is None else str(c)
+
+
+def match_field(name, names):
+    """The field of a layer meant by `name`: the same name; else the only one that is equal without regard to case;
+    else the only one with the same first 10 letters when one of the two names is cut to 10 (a shapefile does that).
+    None when there is none or more than one."""
+    if name in names:
+        return name
+    low = [n for n in names if n.casefold() == str(name).casefold()]
+    if len(low) == 1:
+        return low[0]
+    cut = [n for n in names if same_field(n, name)]
+    if len(cut) != 1 or any(re.fullmatch(re.escape(cut[0].casefold()[:8]) + r"_\d", n.casefold()) for n in names):
+        return None                               # (NAME_OF_TH and NAME_OF__1: two names were cut to the same letters)
+    return cut[0]
+
+
+def same_field(a, b):
+    """True when two field names are one name: any case, or one of them cut to 10 letters."""
+    a, b = str(a).casefold(), str(b).casefold()
+    return a == b or (10 in (len(a), len(b)) and a[:10] == b[:10])
+
+
+def same_levels(a, b):
+    """True when two lists of level fields are the same fields in the same order (see same_field)."""
+    return len(a) == len(b) and all(same_field(x, y) for x, y in zip(a, b)) and \
+        (list(a) == list(b) or len({x.casefold()[:10] for x in a}) == len(a))
+
+
 def clean_text(s, limit=None):
     """Text safe for a cell: no control characters, one line, at most `limit` characters."""
     s = ILLEGAL_CHARACTERS_RE.sub("", str(s))
@@ -514,7 +594,7 @@ def natural_key(v):
     if isinstance(v, (int, float)):
         return (0, (float(v),))
     parts = re.split(r"(\d+)", str(v).casefold())
-    return (1, tuple((0, int(p)) if p.isdigit() else (1, p) for p in parts if p != ""))
+    return (1, tuple((0, int(p)) if p.isdecimal() else (1, p) for p in parts if p != ""))
 
 
 def row_sort_key(key):
@@ -540,11 +620,34 @@ def unique_headers(names):
 
 DATE_ISO = re.compile(r"(?<!\d)(\d{4})[-_.](\d{2})[-_.](\d{2})(?!\d)")
 DATE_DMY = re.compile(r"(?<!\d)(\d{2})[-_.](\d{2})[-_.](\d{4})(?!\d)")
-DATE_COMPACT = re.compile(r"(?<!\d)((?:19|20)\d{2})(\d{2})(\d{2})(?!\d)")
+DATE_COMPACT = re.compile(r"(?<!\d)((?:19|20|25)\d{2})(\d{2})(\d{2})(?!\d)")
+BUDDHIST = range(2500, 2601)          # no report has such a year: it is a Buddhist year (543 more)
+MONTHS = ("January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November",
+          "December")
+
+
+def today():
+    return dt.date.today()
+
+
+def month_text(d):
+    """5 December 2026: day and month cannot be mixed up."""
+    d = dt.date.fromisoformat(d) if isinstance(d, str) else d
+    return f"{d.day} {MONTHS[d.month - 1]} {d.year}"
+
+
+def date_hint(d):
+    """Why a date cannot be the date of a report, or None."""
+    if d > today():
+        return f"the report date {dmy(d)} is in the future (today is {dmy(today())}). Check the day, month and year."
+    if d.year < 2000:
+        return f"the report date {dmy(d)} is before the year 2000. Check the year."
+    return None
 
 
 def parse_date(text):
-    """'2026-01-12' or '12-01-2026' (also with / or .) -> date; (None, hint) when it is not a date."""
+    """'2026-01-12' or '12-01-2026' (also with / or .) -> date; (None, hint) when it is not the date of a report. A
+    Buddhist year (2500 to 2600) is changed to the common year."""
     s = str(text).strip()
     m = re.fullmatch(r"(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})", s)
     if m:
@@ -555,28 +658,71 @@ def parse_date(text):
             return None, "Type the date as YYYY-MM-DD or DD-MM-YYYY, e.g. 2026-01-12."
         d, mo, y = (int(x) for x in m.groups())
     try:
-        return dt.date(y, mo, d), None
+        day = dt.date(y - 543 if y in BUDDHIST else y, mo, d)
     except ValueError:
         return None, f"{s} is not a real date. Type it as YYYY-MM-DD or DD-MM-YYYY."
+    hint = date_hint(day)
+    if hint:
+        return None, hint
+    if y in BUDDHIST:
+        pc.fixed(f"the date {s} is a Buddhist year", f"{dmy(day)} is used")
+    return day, None
 
 
-def dates_in_name(path):
+def dates_in_name(path, say=True):
     """Valid dates found in a file name, in the order they stand there, without repeats. Three ways of
-    writing are known: 2026-01-15, 15-01-2026 (also with _ or .) and 20260115."""
+    writing are known: 2026-01-15, 15-01-2026 (also with _ or .) and 20260115; a Buddhist year is changed to the
+    common year (said aloud unless say=False)."""
     stem = Path(path).stem
     hits = []
     for rx, order in ((DATE_ISO, (0, 1, 2)), (DATE_DMY, (2, 1, 0)), (DATE_COMPACT, (0, 1, 2))):
         for m in rx.finditer(stem):
             g = m.groups()
+            y = int(g[order[0]])
             try:
-                hits.append((m.start(), dt.date(int(g[order[0]]), int(g[order[1]]), int(g[order[2]]))))
+                d = dt.date(y - 543 if y in BUDDHIST else y, int(g[order[1]]), int(g[order[2]]))
             except ValueError:
                 continue
+            if y in BUDDHIST:
+                if date_hint(d):                          # (a number that only looks like a date)
+                    continue
+                if say:
+                    pc.fixed(f"the date {m.group(0)} in the file name is a Buddhist year", f"{dmy(d)} is used")
+            hits.append((m.start(), d))
     out = []
     for _, d in sorted(hits):
         if d not in out:
             out.append(d)
     return out
+
+
+def report_dates(report):
+    """(dates in the name of the report, where they stand): in the file name, or in the name of the layer that was chosen
+    in a GeoPackage of several layers. Both, when the two names say different dates. The layer name of a file with one
+    layer is not looked at: it stays as it was when the file is copied and renamed."""
+    layer = pc.layer_kw(report).get("layer")
+    found, where = dates_in_name(report) or dates_in_name(pc.original(report)), "file name"
+    if layer:
+        named = dates_in_name(Path(layer + ".x"))
+        if named and set(named) != set(found):
+            found, where = found + [d for d in named if d not in found], "file name and layer name" if found else "layer name"
+    return found, where
+
+
+def swapped_day_month(date, before):
+    """The other reading of a date whose day and month are both 12 or less (05-12 / 12-05), when it fits the usual
+    gap between the reports much better than the date given; else None. before = the dates of the earlier reports."""
+    d = dt.date.fromisoformat(date)
+    if d.day > 12 or d.day == d.month or not before:
+        return None
+    other = dt.date(d.year, d.day, d.month)
+    days = [dt.date.fromisoformat(x) for x in sorted(before)]
+    gaps = sorted((b - a).days for a, b in zip(days, days[1:]))
+    usual = gaps[len(gaps) // 2] if gaps else 15
+    now, then = (d - days[-1]).days, (other - days[-1]).days
+    if other > today() or then <= 0 or then > 3 * usual or (0 < now <= 2 * usual):
+        return None
+    return other
 
 
 def dmy(d):
@@ -598,17 +744,98 @@ def file_sig(path):
         return {"name": p.name}
 
 
+_HASH = {}               # files as they are in this run -> content_hash
+
+
+def content_hash(path):
+    """Fingerprint of a layer's content (shapes and attributes); None when it cannot be read. Two runs of the same
+    file give the same text, whatever its date or place; about a second for a gigabyte (kept for the run: _HASH)."""
+    p = Path(path)
+    files = [q for q in pc.file_set(p, (".shp", ".dbf")).values() if q.exists()] if p.suffix.lower() == ".shp" else [p]
+    try:
+        key = tuple((str(q), q.stat().st_size, q.stat().st_mtime_ns) for q in files)
+    except OSError:
+        return None
+    if key in _HASH:
+        return _HASH[key]
+
+    def one(q):
+        h = hashlib.blake2b(digest_size=16)
+        with open(q, "rb") as f:
+            while block := f.read(1 << 22):
+                h.update(block)
+        return h.hexdigest()
+    try:
+        with ThreadPoolExecutor(2) as ex:
+            _HASH[key] = "-".join(ex.map(one, files))
+        return _HASH[key]
+    except OSError:
+        return None
+
+
+
+
+thai_text = pc.thai_text
+
+
+_ROLE = {}               # layer -> its first role in this run whose letters were put right (a survey that is the boundary too is said once)
+_OWN = set()             # the joined boundaries this run wrote: their names were looked at in the files they come from
+
+
+def fix_thai(path, names, data, what):
+    """The columns of a layer with their texts read right (thai_text); said once."""
+    if str(Path(path).resolve()) in _OWN:
+        return data
+    out, done, enc, count, thai = [], [], None, 0, False
+    settled = any(np.asarray(c).dtype.kind in "OU" for c in data) and pc.letters_settled(path)
+    for n, col in zip(names, data):
+        new, e = (col, None) if settled else thai_text(col)
+        out.append(new)
+        if e:
+            done.append(str(n))
+            enc, count, thai = e, count + e.count, thai or e.thai
+        elif not settled:
+            unsure = pc.unsure_letters(col)
+            if unsure:
+                _say_once(f"the names in the column '{n}' of the {what} {Path(path).name} may have been saved with the wrong "
+                          f"letters (for example '{clean_text(unsure[0], 30)}'). They are kept as they are. Check the names in the result")
+    if done and (what not in ("boundary", "field survey") or _ROLE.setdefault((str(path), *done), what) == what):
+        pc.fixed(f"the names in the {what} {Path(path).name} were read with the wrong code page ({', '.join(done)})",
+                 f"read as {f'Thai ({enc})' if thai else enc} ({pc.plural(count, 'name')})")
+    for n, col in zip(names, out) if not pc._enc_kw(path) else ():         # (else the shared part has said it)
+        bad = next((v for v in np.asarray(col, dtype=object).tolist() if isinstance(v, str) and "\ufffd" in v), None)
+        if bad is not None:
+            _say_once(f"{what} {Path(path).name}: some texts of the column '{n}' cannot be read (e.g. '{clean_text(bad, 30)}'). "
+                      f"The .cpg file is missing or wrong; save the layer again as UTF-8.")
+    return out
+
+
+_SAID = set()
+
+
+def _say_once(text):
+    if text not in _SAID:
+        _SAID.add(text)
+        pc.warn(text, once=True)
+
+
 # ---------------------------------------------------------------- reading layers
 def layer_fields(path):
     """[(field name, distinct values, two example values)] of a layer, in file order."""
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
+        if Path(path).suffix.lower() == ".shp" and not pc._enc_kw(path):
+            try:                                     # (question mode shows names before the inputs are checked)
+                pc._settle_names(Path(path), "layer", [])
+            except Exception:
+                pass                                 # (said when the inputs are checked)
         info = pc.vector_info(path)
         names = [str(n) for n in info.get("fields", [])]
         if not names:
             return []
         meta, _, _, data = pc.vector_read(path, read_geometry=False, columns=names)
     got = [str(x) for x in meta["fields"]]
+    data = fix_thai(path, got, data, "layer")
     out = []
     for n in names:                                  # in the order of the layer
         col = data[got.index(n)]
@@ -626,12 +853,106 @@ def field_list_lines(fields):
     return lines
 
 
+def drawn_edges(geoms, crs, metres=EDGE_M):
+    """Polygons in degrees whose edges longer than `metres` have points in between, on the straight line as it is drawn in the file
+    (pc.drawn_edges): with its two ends projected only, a long edge runs beside that line (14 m for 50 km) and the crop there goes to
+    the neighbour. Layers in metres come back as they are."""
+    return pc.drawn_edges(geoms, crs, metres) if pyproj.CRS(crs).is_geographic else geoms
+
+
+def with_edge_land(parts, prow, g, crs, area_crs, workers=1):
+    """The units (parts, row of each) of a boundary or a field survey, with the land along their long edges that only the straight line
+    between the two projected corners holds. A layer drawn in metres and saved in degrees with its corners only means that line, and
+    nothing in the file tells it: so crop counts as outside only when it lies outside both lines. Such land goes to the unit of the
+    edge, never to land that another unit holds. g = the polygons as they are in the file. Units without long edges: no change."""
+    if not len(parts) or pyproj.CRS(crs) == pyproj.CRS(area_crs):
+        return parts, prow
+    drawn = drawn_edges(g, crs)
+    if drawn is g:
+        return parts, prow
+    rows = np.flatnonzero([a is not b for a, b in zip(drawn, g)])
+    plain, r = clean_projected(g[rows], crs, area_crs, workers)
+    a, b = STRtree(parts).query(plain, predicate="intersects")
+    order = np.argsort(a, kind="stable")
+    a, b = a[order], b[order]
+    near = dict(zip(np.unique(a).tolist(), np.split(b, np.flatnonzero(np.diff(a)) + 1)))
+    with ThreadPoolExecutor(max(1, workers)) as ex:
+        cut = list(ex.map(lambda i: shapely.difference(plain[i], shapely.union_all(parts[near[i]])) if i in near else plain[i], range(len(plain))))
+        strips, at = _polygons_of(np.array(cut, dtype=object), rows[r])
+        wide = shapely.area(strips) > pc.NOISE_M2
+        strips, at, _ = first_wins(strips[wide], at[wide], workers)
+        if not len(at):
+            return parts, prow
+        rows, new = np.unique(at), ~np.isin(prow, at)               # one shape with its unit: crop inside it is taken whole
+        whole = list(ex.map(lambda i: shapely.union_all(np.concatenate([parts[prow == i], strips[at == i]])), rows))
+    whole, at = _polygons_of(np.array(whole, dtype=object), rows)
+    rows = np.concatenate([prow[new], at])
+    order = np.argsort(rows, kind="stable")                         # (the parts stand in the order of the rows)
+    return np.concatenate([parts[new], whole])[order], rows[order]
+
+
+def clean_projected(g, crs, area_crs, workers=1, rep=None, edges=False):
+    """pc.clean_polygons of the polygons of a layer, projected to area_crs. rep gets only what is wrong in the file
+    itself. A polygon that is right as saved and crosses itself only after the projection (two of its lines lie closer
+    together than a straight line of the file bends) is repaired too, but it is no fault of the input:
+    rep['projected'] = the number of such polygons, rep['pieces'] = how many polygons more they are now.
+    edges = True: long edges stay where they are drawn (drawn_edges)."""
+    rep = {} if rep is None else rep
+    keep = ~shapely.is_missing(g)
+    keep[keep] = ~shapely.is_empty(g[keep])
+    if not keep.any() or pyproj.CRS(crs) == pyproj.CRS(area_crs):
+        return pc.clean_polygons(g, workers, rep)
+    saved, g = g, g.copy()
+    g[keep] = pc.project_geoms(drawn_edges(g[keep], crs) if edges else g[keep], crs, area_crs, workers)
+    idx = np.flatnonzero(keep & np.isin(shapely.get_type_id(g), (3, 6)))
+    if len(idx):
+        with ThreadPoolExecutor(max(1, workers)) as ex:
+            ok = np.concatenate(list(ex.map(lambda i: shapely.is_valid(g[idx[i]]), pc._chunks(len(idx), workers))))
+        idx = idx[~ok]
+        idx = idx[shapely.is_valid(saved[idx])]
+        idx = idx[np.array([np.isfinite(shapely.get_coordinates(x)).all() for x in g[idx]], dtype=bool)]
+    if not len(idx):
+        return pc.clean_polygons(g, workers, rep)
+    mine = {}
+    new = pc.repair(g[idx], workers, mine)
+    for i in np.flatnonzero(shapely.get_type_id(new) == 7):         # (its polygons, without loose lines and points)
+        some = pc.polys_only(new[i:i + 1])
+        new[i] = shapely.multipolygons(some) if len(some) > 1 else some[0] if len(some) else new[i]
+    good = np.isin(shapely.get_type_id(new), (3, 6)) & (shapely.area(new) > 0)
+    idx, new = idx[good], new[good]
+    more_parts = int(((shapely.get_type_id(new) == 6) & (shapely.get_type_id(g[idx]) == 3)).sum())
+    g[idx] = new
+    parts, prow = pc.clean_polygons(g, workers, rep)
+    if more_parts:                                    # (one polygon in the file, not a multi-part feature)
+        rep["split"] = rep.get("split", 0) - more_parts
+    pc.add_report(rep, {"projected": len(idx), "repair_big": mine.get("repair_big", 0),
+                        "repair_worst": mine.get("repair_worst", []),
+                        "pieces": int(np.isin(prow, idx).sum() - shapely.get_num_geometries(saved[idx]).sum())})
+    return parts, prow
+
+
+def say_shapes(what, rep, notes):
+    """The lines about the shapes of an input: pc.say_repairs for the faults of the file, and a NOTE for the polygons
+    that only the projection broke (clean_projected)."""
+    n = pc.say_repairs(what, rep)
+    if n:
+        notes.append(n)
+    k = rep.get("projected", 0)
+    if k:
+        n = (f"{what}: {pc.plural(k, 'polygon')} {'is' if k == 1 else 'are'} right in the file and "
+             f"{'crosses itself' if k == 1 else 'cross themselves'} by a hair only in the projection for the areas; "
+             f"{'it was' if k == 1 else 'they were'} put right for the count.")
+        print(f"NOTE: {n}")
+        notes.append(n)
+
+
 def read_polygons(path, columns, area_crs, what, assume_crs=None, workers=1, notes=None, part=None, counts=None):
     """(polygons in area_crs, row of each polygon, column arrays, layer crs) of a vector layer; dirty shapes
-    repaired (pc.clean_polygons) and one NOTE with the counts. part = (first feature, number of features)
-    reads only that slice; with `counts` (a dict) the repair counts are added to it and no NOTE is printed
+    repaired (clean_projected) and one NOTE with the counts. part = (first feature, number of features)
+    reads only that slice, part = an array of feature ids only these; with `counts` (a dict) the repair counts are added to it and no NOTE is printed
     (the caller prints one for all the parts)."""
-    kw = {} if part is None else {"skip_features": int(part[0]), "max_features": int(part[1])}
+    kw = {} if part is None else {"fids": part} if isinstance(part, np.ndarray) else \
+        {"skip_features": int(part[0]), "max_features": int(part[1])}
     try:
         meta, _, wkb, data = pc.vector_read(path, read_geometry=True, columns=list(columns), **kw)
     except UserError:
@@ -640,6 +961,8 @@ def read_polygons(path, columns, area_crs, what, assume_crs=None, workers=1, not
         raise UserError(f"cannot read the {what} {Path(path).name} ({str(e).splitlines()[0][:200]}). {pc.FORMAT_HINT}")
     got = [str(x) for x in meta.get("fields", [])]
     data = [data[got.index(c)] for c in columns]
+    if what != "report":
+        data = fix_thai(path, columns, data, what)
     g, bad = pc.from_wkb_safe(wkb)
     lcrs = meta.get("crs") or ("EPSG:4326" if pc.is_geojson(path) else None) or assume_crs
     if lcrs is None:
@@ -652,23 +975,26 @@ def read_polygons(path, columns, area_crs, what, assume_crs=None, workers=1, not
         if min(x0, x1) < -360 or max(x0, x1) > 360 or min(y0, y1) < -90.001 or max(y0, y1) > 90.001:
             why = ("says it is in degrees" if meta.get("crs") else
                    "has no coordinate system and was taken to be in degrees (WGS 84)")
+            if max(abs(x0), abs(x1)) <= 90.001 and max(abs(y0), abs(y1)) <= 360:
+                raise UserError(
+                    f"the {what} {Path(path).name} {why}, but its latitudes run from {y0:,.0f} to {y1:,.0f}, and there is none beyond 90: "
+                    f"latitude and longitude are exchanged in it. Save the layer again with the longitude as x and the latitude as y.")
             raise UserError(
                 f"the {what} {Path(path).name} {why}, but its coordinates are not degrees (x from {x0:,.0f} to "
                 f"{x1:,.0f}, y from {y0:,.0f} to {y1:,.0f}): they look like metres. Its coordinate system is "
                 f"missing or wrong. Save the layer again with its real coordinate system (in QGIS: Export > Save "
                 f"Features As, CRS = the projected one it was made in).")
-    if keep.any() and pyproj.CRS(lcrs) != area_crs:
-        g = g.copy()
-        g[keep] = pc.project_geoms(g[keep], lcrs, area_crs, workers)
-    parts, prow = pc.clean_polygons(g, workers, rep)
+    if len(g) and part is not None:                    # (the rows of the file, for the lines about them)
+        rep["row_ids"] = np.asarray(part) - (Path(path).suffix.lower() == ".gpkg") if isinstance(part, np.ndarray) else \
+            np.arange(len(g)) + int(part[0])
+    parts, prow = clean_projected(g, lcrs, area_crs, workers, rep, edges=True)
+    if what == "boundary":
+        parts, prow = with_edge_land(parts, prow, g, lcrs, area_crs, workers)
     if counts is not None:
-        for k, v in rep.items():
-            counts[k] = counts.get(k, 0) + v
+        pc.add_report(counts, rep)
         return parts, prow, data, lcrs
-    note = pc.input_note(what, rep)
-    if note and notes is not None:
-        print(f"NOTE: {note}")
-        notes.append(note)
+    if notes is not None:
+        say_shapes(what, rep, notes)
     return parts, prow, data, lcrs
 
 
@@ -685,10 +1011,13 @@ def layer_bounds(path):
     return tuple(float(v) for v in b)
 
 
-def boundary_units(path, fields, area_crs, workers=1, notes=None, assume_crs=None):
+def boundary_units(path, fields, area_crs, workers=1, notes=None, assume_crs=None, shared=None, survey=None):
     """Boundary polygons ready for assignment: (polygons, unit index of each, unit keys, overlap m2, n features).
-    Overlaps between features: the first feature in file order keeps the shared part."""
-    parts, prow, data, _ = read_polygons(path, fields, area_crs, "boundary", assume_crs, workers, notes)
+    Overlaps between features: the first feature in file order keeps the shared part. shared = a dict that gets the
+    shared area (m2) of every two units that overlap, {(key, key): m2}. survey = the id columns when this layer is the field
+    survey of the run too: what is wrong in its shapes and ids was said when the survey was read."""
+    parts, prow, data, _ = read_polygons(path, fields, area_crs, "boundary", assume_crs, workers, notes,
+                                         counts=None if survey is None else {})
     n = len(data[0]) if len(data) else 0
     cols = [np.asarray(c, dtype=object) for c in data]
     keys, merged = row_keys(cols, n)
@@ -711,11 +1040,17 @@ def boundary_units(path, fields, area_crs, workers=1, notes=None, assume_crs=Non
                     f"); they are shown as '{NO_VALUE}'. Check the boundary layer if this is not meant.")
             print(f"NOTE: {note}")
             notes.append(note)
-    twin_note(merged, notes, "boundary", "level value", "unit")
+    if survey is None or set(fields) - set(survey):
+        twin_note(merged, notes, "boundary", "level value", "unit")
     uniq = {}
     unit_of_row = np.array([uniq.setdefault(k, len(uniq)) for k in keys], dtype=np.int64)
     unit_keys = list(uniq)
-    parts, prow, overlap = first_wins(parts, prow, workers)
+    pairs = []
+    parts, prow, overlap = first_wins(parts, prow, workers, pairs)
+    if shared is not None:
+        for a, b, m2 in pairs:
+            k = (keys[a], keys[b])
+            shared[k] = shared.get(k, 0.0) + m2
     return parts, unit_of_row[prow], unit_keys, overlap, n
 
 
@@ -750,9 +1085,9 @@ def twin_note(merged, notes, what, value_word, unit_word):
         notes.append(note)
 
 
-def first_wins(parts, prow, workers=1):
+def first_wins(parts, prow, workers=1, shared=None):
     """Polygons that overlap: the first polygon in file order keeps the shared part (parts are in row order).
-    Returns (parts, row of each part, area cut away in m2)."""
+    Returns (parts, row of each part, area cut away in m2). shared = a list that gets (first row, later row, m2)."""
     overlap = 0.0
     if len(parts) > 1:
         pairs = pc._real_overlaps(parts, pc.NOISE_M2, workers=workers)
@@ -761,6 +1096,8 @@ def first_wins(parts, prow, workers=1):
             for a, b in pairs:            # a < b: a comes first in file order (parts are in row order)
                 if prow[a] != prow[b]:
                     earlier.setdefault(int(b), []).append(int(a))
+                    if shared is not None:
+                        shared.append((int(prow[a]), int(prow[b]), shapely.intersection(parts[a], parts[b]).area))
             parts = parts.copy()
             for j in sorted(earlier):
                 before = parts[j].area
@@ -777,7 +1114,7 @@ def first_wins(parts, prow, workers=1):
 
 
 # ---------------------------------------------------------------- boundary from several layers (one per level)
-# Analysts often have one file per level (for example 1 region, 7 provinces, 57 districts, 326 subdistricts, each
+# Analysts often have one file per level (for example 1 region, 4 provinces, 20 districts, 90 subdistricts, each
 # file with one name field). The tool joins them itself: the file with the most polygons gives the units.
 # When the levels nest, every unit keeps its geometry exactly and takes the name of the bigger unit of each other
 # level that holds it. When they cross, the units are cut into the pieces of the overlay of all levels (each piece
@@ -845,7 +1182,7 @@ def as_paths(boundary):
     items = boundary if isinstance(boundary, (list, tuple)) else [boundary]
     out = []
     for b in items:
-        out.extend(Path(x) for x in (split_paths(b) if isinstance(b, str) else [b]))
+        out.extend(pc.open_input(x, "boundary", many=True) for x in (split_paths(b) if isinstance(b, str) else [b]))
     return out
 
 
@@ -874,29 +1211,30 @@ def _read_layer(path, layer, geometry=True, what="boundary", dates_as_text=False
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
             try:
-                meta, _, wkb, data = pyogrio.raw.read(str(path), layer=layer, read_geometry=geometry)
+                meta, _, wkb, data = pc.vector_read(path, layer=layer, read_geometry=geometry)
             except Exception:
                 # a date field with a date that does not exist (e.g. year 0) stops the read of the whole table:
                 # read the layer again without its date fields (a date is never the name of a unit), or with the
                 # dates as text when the date fields are wanted (the field survey)
-                info = pyogrio.read_info(str(path), layer=layer)
+                info = pc.vector_info(path, layer=layer)
                 keep = [str(f) for f, t in zip(info.get("fields", []), info.get("dtypes", []))
                         if not str(t).startswith("datetime")]
                 if len(keep) == len(info.get("fields", [])):
                     raise
                 if dates_as_text:
-                    meta, _, wkb, data = pyogrio.raw.read(str(path), layer=layer, read_geometry=geometry,
+                    meta, _, wkb, data = pc.vector_read(path, layer=layer, read_geometry=geometry,
                                                           datetime_as_string=True)
                 else:
-                    meta, _, wkb, data = pyogrio.raw.read(str(path), layer=layer, read_geometry=geometry,
+                    meta, _, wkb, data = pc.vector_read(path, layer=layer, read_geometry=geometry,
                                                           columns=keep)
             n = len(wkb) if geometry else (len(data[0]) if len(data) else
-                                           int(pyogrio.read_info(str(path), layer=layer).get("features") or 0))
+                                           int(pc.vector_info(path, layer=layer).get("features") or 0))
     except Exception as e:
         raise UserError(f"cannot read the {what} file {Path(path).name} ({str(e).splitlines()[0][:200]}). "
                         f"{pc.FORMAT_HINT}")
     fields = [str(x) for x in meta.get("fields", [])]
-    crs = meta.get("crs") or ("EPSG:4326" if pc.is_geojson(path) else None)
+    data = fix_thai(path, fields, data, what)
+    crs = pc.fixed_crs(path) or meta.get("crs") or ("EPSG:4326" if pc.is_geojson(path) else None)
     return {"wkb": wkb, "fields": fields, "cols": dict(zip(fields, data)),
             "dtypes": dict(zip(fields, (str(t) for t in meta.get("dtypes", [])))), "crs": crs, "n": n}
 
@@ -905,24 +1243,97 @@ def _looks_like_report(path, layer, class_field=None):
     """True when the layer has the class field of the report ('predicted' or the chosen one) holding 81 or 82.
     (Only that field is looked at: a code field of a boundary may well hold 81 or 82 as a unit code.)"""
     try:
-        info = pyogrio.read_info(str(path), layer=layer)
+        info = pc.vector_info(path, layer=layer)
         want = {"predicted", (class_field or "predicted").casefold()}
         cols = [str(f) for f in info.get("fields", []) if str(f).casefold() in want]
         if not cols:
             return False
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
-            _, _, _, data = pyogrio.raw.read(str(path), layer=layer, read_geometry=False, columns=cols)
+            _, _, _, data = pc.vector_read(path, layer=layer, read_geometry=False, columns=cols)
         return any({code_text(v) for v in np.asarray(c, dtype=object)} & {REMAIN, HARVEST} for c in data)
     except Exception:
         return False
 
 
-def boundary_sources(paths, report=None, class_field=None, layer=None):
+def folder_layer(q, bad=None):
+    """A file of a boundary folder after the checks a single boundary file gets (pc.open_input): a missing .shx is made
+    again. A damaged file is added to the list bad as (path, why) and None comes back (see leave_out); without a list it stops
+    the run. A shapefile of points or lines comes back as it is (it is left out)."""
+    if q.suffix.lower() == ".shp":
+        with open(q, "rb") as f:
+            h = f.read(36)
+        if len(h) == 36 and int.from_bytes(h[32:36], "little") not in (0, 5, 15, 25, 31):
+            return q
+    try:
+        return pc.open_input(q, "boundary")
+    except UserError as e:
+        if bad is None:
+            raise not_in_folder(q, e)
+        bad.append((q, e))
+        return None
+
+
+def not_in_folder(q, e, more=""):
+    return UserError(f"{str(e).rstrip('.')}. (If it does not belong to the boundary, take it out of the folder {q.parent.name}{more}.)")
+
+
+NO_LAYER = "not a readable vector layer"
+
+
+def table_fields(q):
+    """The field names of a damaged shapefile, from the first bytes of its .dbf, or None when they are not known."""
+    dbf = pc.side_file(q, ".dbf") if q.suffix.lower() == ".shp" else None
+    try:
+        raw = dbf.read_bytes()[:32 + 32 * 256] if dbf else b""
+    except OSError:
+        return None
+    out, k = [], 32
+    while k + 32 <= len(raw) and raw[k] != 13:
+        out.append(raw[k:k + 11].split(b"\0")[0].decode("latin-1").casefold())
+        k += 32
+    return out or None
+
+
+def leave_out(bad, good, fields=None, class_field=None):
+    """The damaged files of a boundary folder that the boundary does not need: [(name, why)] for the line 'left out'. good
+    = its whole files [(path, layer)], fields = the level fields, when they are known. A file is not needed when it is a
+    harvest report, or when the whole files hold every level: all in one file, or each in exactly one. When the levels
+    are to be found by the tool, the damaged file may be one of them: the run stops, and only an empty file (nothing says
+    that it is one) is left out with a WARNING."""
+    if not bad:
+        return []
+    want = [f.casefold() for f in fields or ()]
+    have = []
+    for p, layer in good:
+        try:
+            have.append({str(f).casefold() for f in pc.vector_info(p, layer=layer).get("fields", [])})
+        except Exception:
+            have.append(set())
+    holders = [[i for i, h in enumerate(have) if f in h] for f in want]
+    whole = bool(want) and (any(set(want) <= h for h in have) or (
+        all(len(h) == 1 for h in holders) and len({h[0] for h in holders}) == len(want)))
+    out = []
+    for q, e in bad:
+        cols, empty = table_fields(q), q.stat().st_size == 0
+        report = bool(cols) and bool({"predicted", (class_field or "predicted").casefold()} & set(cols))
+        if not good or not (report or whole or empty and not want):
+            raise not_in_folder(q, e, "" if want or not good else ", or name the level fields with --levels")
+        why = "an empty file" if empty else "damaged, " + ("a harvest report" if report else "not needed")
+        if not (report or whole and (empty or cols and not set(want) & set(cols))):
+            pc.warn(f"the file {q.name} in the boundary folder {q.parent.name} is {'empty' if empty else 'damaged'} and is left out; "
+                    + ("the other files hold every level" if whole else "the levels are taken from the other files")
+                    + ". If it belongs to the boundary, copy it again and run again", once=True)
+        out.append((q.name, why))
+    return out
+
+
+def boundary_sources(paths, report=None, class_field=None, layer=None, fields=None):
     """The files (and folders) given as the boundary -> (sources, skipped). A folder gives the vector files in it
     (not its sub-folders). Left out, with the reason: the report, layers whose class field holds 81 / 82 (when
-    there are several files), layers without polygons or features, and a joined boundary written by this tool
-    when other files are there.
+    there are several files), layers without polygons or features, a damaged file of a folder that the boundary does
+    not need (leave_out; fields = the level fields, when they are known), and a joined boundary written by this tool when
+    other files are there.
     source = {'path', 'layer', 'name', 'n'}; skipped = [(name, why)]."""
     rep = Path(report).resolve() if report else None
     files, skipped, made = [], [], []
@@ -940,7 +1351,7 @@ def boundary_sources(paths, report=None, class_field=None, layer=None):
             files.append((p, False))
         else:
             raise UserError(f"boundary file or folder not found: {p}")
-    seen, sources = set(), []
+    seen, sources, bad = set(), [], []
     several = len(files) > 1                     # one file given on its own is used as it is (as before)
     for p, in_folder in files:
         key = p.resolve()
@@ -950,13 +1361,20 @@ def boundary_sources(paths, report=None, class_field=None, layer=None):
         if rep is not None and key == rep:
             skipped.append((p.name, "the harvest report"))
             continue
+        if in_folder:
+            p = folder_layer(p, bad)
+            if p is None:
+                continue
         try:
             layers = pc.list_layers(p)
         except UserError:
-            if in_folder:
-                skipped.append((p.name, "not a readable vector layer"))
-                continue
-            raise
+            if not in_folder:
+                raise
+            if p.suffix.lower() == ".json":              # (many a .json file is no layer at all)
+                skipped.append((p.name, NO_LAYER))
+            else:
+                bad.append((p, UserError(f"the boundary {p.name} is damaged or was not copied completely. Copy it again")))
+            continue
         many = len(layers) > 1                   # read a layer by its name only when the file has several
         if layer is not None:
             if layer not in [x[0] for x in layers]:
@@ -982,6 +1400,7 @@ def boundary_sources(paths, report=None, class_field=None, layer=None):
         skipped.extend((s["name"], "made by this tool in an earlier run (the joined levels)") for s in made)
     else:
         sources = made
+    skipped.extend(leave_out(bad, [(x["path"], x["layer"]) for x in sources], fields, class_field))
     if not sources:
         why = "; ".join(f"{n}: {w}" for n, w in skipped)
         raise UserError("no boundary layer was found in what was given" + (f" ({why})" if why else ""))
@@ -1103,10 +1522,11 @@ def _project_clean(src, crs, workers):
     g, _ = pc.from_wkb_safe(_rows(src, src["wkb"]))
     keep = ~shapely.is_missing(g)
     keep[keep] = ~shapely.is_empty(g[keep])
+    saved = g
     if keep.any() and pyproj.CRS(src["crs"]) != pyproj.CRS(crs):
         g = g.copy()
-        g[keep] = pc.project_geoms(g[keep], src["crs"], crs, workers)
-    return pc.clean_polygons(g, workers, {})
+        g[keep] = pc.project_geoms(drawn_edges(g[keep], src["crs"]), src["crs"], crs, workers)
+    return with_edge_land(*pc.clean_polygons(g, workers, {}), saved, src["crs"], crs, workers)
 
 
 def _safe_areas(a, b):
@@ -1119,8 +1539,8 @@ def _safe_areas(a, b):
             try:
                 out[k] = shapely.intersection(a[k], b[k]).area
             except Exception:
-                out[k] = shapely.intersection(shapely.make_valid(shapely.set_precision(a[k], 1e-6)),
-                                              shapely.make_valid(shapely.set_precision(b[k], 1e-6))).area
+                out[k] = shapely.intersection(pc.repair(shapely.set_precision(a[k], 1e-6)),
+                                              pc.repair(shapely.set_precision(b[k], 1e-6))).area
         return out
 
 
@@ -1185,7 +1605,7 @@ def _work_crs(sources):
         g, _ = pc.from_wkb_safe(_rows(s, s["wkb"]))
         g = g[~shapely.is_missing(g)]
         if len(g) and s["crs"]:
-            return pc.resolve_area_crs(None, s["crs"], tuple(shapely.total_bounds(g)), warn=False)
+            return pc.resolve_area_crs(None, s["crs"], tuple(shapely.total_bounds(g)), False, False)
     raise UserError("the boundary files have no polygons with a coordinate system")
 
 
@@ -1227,7 +1647,7 @@ def _own_title(lv):
 
 
 def plan_boundary(paths, report=None, class_field=None, levels=None, layer=None, workers=1, ask_field=None,
-                  fallback_crs=None):
+                  fallback_crs=None, season_fields=None):
     """Work out the levels of a boundary given as several files, a folder or one stacked file.
 
     levels = None (automatic), or the user's choice: [{'field', 'title'}] (flags: matched to the files by field
@@ -1235,9 +1655,10 @@ def plan_boundary(paths, report=None, class_field=None, levels=None, layer=None,
     Returns None when the boundary is one ordinary layer (all level fields in every polygon); else the plan:
     {'levels': [source with 'field', 'name', 'title'] from the largest unit inwards, 'skipped', 'stacked',
     'given', 'notes'}. ask_field(source) asks for the name field when it is not clear (question mode).
-    fallback_crs = the coordinate system taken when no boundary file has one (the report's)."""
+    fallback_crs = the coordinate system taken when no boundary file has one (the report's). season_fields = the level
+    fields of the previous workbook."""
     paths = [Path(p) for p in paths]
-    sources, skipped = boundary_sources(paths, report, class_field, layer)
+    sources, skipped = boundary_sources(paths, report, class_field, layer, [lv["field"] for lv in levels or []] or season_fields)
     notes = []
     for s in sources:                                 # one file: the attributes tell first whether it is stacked
         s.update(_read_layer(s["path"], s["layer"], geometry=len(sources) > 1))
@@ -1394,7 +1815,7 @@ def join_levels(plan, area_crs, workers=1):
     # question mode joins once for the summary; the run that follows builds the plan again from the same files:
     # the result of the last join is kept, so the same files, fields and projection are not joined twice
     memo_key = (k, json.dumps([[file_sig(x["path"]), str(Path(x["path"]).resolve()), x.get("layer"), x["field"],
-                                None if x.get("rows") is None else
+                                pc.fixes_of(x["path"]), None if x.get("rows") is None else
                                 hashlib.sha1(np.ascontiguousarray(np.asarray(x["rows"])).tobytes()).hexdigest()]
                                for x in lv], sort_keys=True, default=str))
     if _JOIN_MEMO.get("key") == memo_key:
@@ -1489,8 +1910,8 @@ def _cut_by(pieces, bparts, workers):
                 out.append((shapely.intersection(rest, bparts[b]), b))
                 rest = shapely.difference(rest, bparts[b])
             except shapely.errors.GEOSException:          # a shape GEOS cannot cut: snapped to a micrometre grid
-                r2 = shapely.make_valid(shapely.set_precision(rest, 1e-6))
-                b2 = shapely.make_valid(shapely.set_precision(bparts[b], 1e-6))
+                r2 = pc.repair(shapely.set_precision(rest, 1e-6))
+                b2 = pc.repair(shapely.set_precision(bparts[b], 1e-6))
                 out.append((shapely.intersection(r2, b2), b))
                 rest = shapely.difference(r2, b2)
         out.append((rest, -1))
@@ -1726,7 +2147,12 @@ def plan_crs_bounds(plan):
 
 def joined_path(out):
     out = Path(out)
-    return out.with_name(out.stem + JOINED_SUFFIX + ".gpkg")
+    path = out.with_name(out.stem + JOINED_SUFFIX + ".gpkg")
+    if pc.WINDOWS and len(str(path)) + 8 > pc.WINDOWS_PATH:
+        path = Path(tempfile.gettempdir()) / "harvest_tools" / f"{pc._hash(str(out))[:12]}{JOINED_SUFFIX}.gpkg"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        pc.fixed("the path of the joined boundary is too long for Windows", f"it is written as {path}")
+    return path
 
 
 def write_joined(plan, path):
@@ -1764,6 +2190,7 @@ def write_joined(plan, path):
                           fields=[x["level"] for x in plan["levels"]], geometry_type="Unknown", crs=crs,
                           driver="GPKG", layer=JOINED_LAYER)
         os.replace(tmp, path)
+        _OWN.add(str(path.resolve()))
     except OSError as e:
         raise UserError(f"cannot write the joined boundary {path} ({e}). Close it if it is open in QGIS or "
                         f"another program, and run again.")
@@ -1948,7 +2375,7 @@ def _metric_geoms(src):
                 g, _ = pc.from_wkb_safe(src["wkb"])
                 ok = ~shapely.is_missing(g)
                 if ok.any():
-                    crs = pc.resolve_area_crs(None, src["crs"], tuple(shapely.total_bounds(g[ok])), warn=False)
+                    crs = pc.resolve_area_crs(None, src["crs"], tuple(shapely.total_bounds(g[ok])), False, False)
                     if pyproj.CRS(src["crs"]) != crs:
                         g = g.copy()
                         g[ok] = pc.project_geoms(g[ok], src["crs"], crs, pc.n_cpus())
@@ -2188,8 +2615,7 @@ _FIELD_MEMO = {}          # the last field survey layer read: {'key', 'src'} (it
 def read_field_layer(path, layer=None):
     """The field survey layer, read once (geometry and every column); a date that does not exist does not stop
     the read (the date columns are then read as text)."""
-    sig = file_sig(path)
-    key = (str(Path(path).resolve()), layer, sig.get("size"), sig.get("mtime"))
+    key = (str(Path(path).resolve()), layer, content_hash(path), pc.fixes_of(path))
     if _FIELD_MEMO.get("key") != key:
         _FIELD_MEMO.clear()
         _FIELD_MEMO.update(key=key, src=_read_layer(path, layer, True, "field survey", dates_as_text=True))
@@ -2208,17 +2634,10 @@ def prepare_fields(src, id_col, columns, area_crs, workers=1, notes=None, assume
     lcrs = src["crs"] or assume_crs
     if lcrs is None:
         raise UserError(f"the field survey layer {name} has no coordinate system (.prj missing)")
-    keep = ~shapely.is_missing(g)
-    keep[keep] = ~shapely.is_empty(g[keep])
-    if keep.any() and pyproj.CRS(lcrs) != area_crs:
-        g = g.copy()
-        g[keep] = pc.project_geoms(g[keep], lcrs, area_crs, workers)
     rep = {"unreadable": bad} if bad else {}
-    parts, prow = pc.clean_polygons(g, workers, rep)
-    note = pc.input_note("field survey", rep)
-    if note and notes is not None:
-        print(f"NOTE: {note}")
-        notes.append(note)
+    parts, prow = clean_projected(g, lcrs, area_crs, workers, rep, edges=True)
+    if notes is not None:
+        say_shapes("field survey", rep, notes)
     n = src["n"]
     keys, merged = row_keys([np.asarray(_id_col(src, c), dtype=object) for c in id_cols], n)
     twin_note(merged, notes, "field survey", "field id", "field")
@@ -2230,6 +2649,8 @@ def prepare_fields(src, id_col, columns, area_crs, workers=1, notes=None, assume
     parts, prow, overlap = first_wins(parts, prow, workers)
     punit = unit_of_row[prow]
     survey = np.bincount(punit, weights=shapely.area(parts), minlength=n_ids) if len(parts) else np.zeros(n_ids)
+    parts, prow = with_edge_land(parts, prow, g, lcrs, area_crs, workers)              # (for the crop only, not for the survey area)
+    punit = unit_of_row[prow]
     # the attributes of a field drawn as several polygons: those of its largest polygon (first in file order on a tie)
     order = np.lexsort((-row_area, unit_of_row))
     head = order[np.r_[True, unit_of_row[order][1:] != unit_of_row[order][:-1]]] if n else order
@@ -2282,7 +2703,8 @@ def field_notes(fl, unit, notes, warns=None):
     if fl["no_id"]:
         out.append(f"field survey: {pc.plural(fl['no_id'], 'polygon')} {'has' if fl['no_id'] == 1 else 'have'} no "
                    f"field id; together they are the row '{NO_VALUE}'.")
-    if round(fl["overlap"] / unit.m2, unit.decimals) > 0:           # (only when it shows in the unit)
+    if round(fl["overlap"] / unit.m2, unit.decimals) > 0 and not fl.get("same_layer"):      # (only when it shows in the unit; the
+        # same layer as boundary: the line about the boundary says it)
         out.append(f"field survey: polygons overlap each other ({pc.area_text(fl['overlap'] / unit.m2, unit)} "
                    f"{unit.text} in all); the shared part is counted once, for the polygon that comes first in the "
                    f"file.")
@@ -2298,6 +2720,16 @@ def pct_round(part, whole):
     return int(math.floor(round(100.0 * part / whole, 9) + 0.5))        # (round(..., 9): 99.4999999 is 99.5)
 
 
+def so_far(tab, key):
+    """Harvested so far of one row at every report date. Harvested stays harvested: when a report shows less than an
+    earlier one, the earlier area is kept."""
+    out, top = [], -math.inf
+    for d in tab.dates:
+        top = max(top, tab.at(key, d, HARVEST))
+        out.append(top)
+    return out
+
+
 def field_status(tab, key, eps):
     """(status, start date, completion date) of one field from its history in `tab` (a Table3).
     P = harvested % rounded to a whole percent. No crop on the last report -> 'No Sugarcane Detected'; P = 0 ->
@@ -2306,9 +2738,9 @@ def field_status(tab, key, eps):
     and the two dates never contradict each other (a start date only when the harvest has started, a completion
     date only when the field is harvested)."""
     ps = []
-    for d in tab.dates:
+    for d, h in zip(tab.dates, so_far(tab, key)):
         t = tab.at(key, d)
-        ps.append(pct_round(tab.at(key, d, HARVEST), t) if t >= eps else None)
+        ps.append(pct_round(h, t) if t >= eps else None)
     last = ps[-1]
     if last is None:
         return ST_NONE, None, None
@@ -2352,8 +2784,8 @@ def plan_parts(report, n_features):
 
 def drop_copies(crop, codes):
     """Exact copies among the report polygons: (keep mask, area dropped, area of copies with another code).
-    A copy with the same class is counted once; a copy with another class is kept (both are counted) and its
-    area is reported, because the tool cannot know which class is right."""
+    A copy with the same class is counted once; a copy with another class is kept here, and
+    settle_overlaps decides which class has the place."""
     n = len(crop)
     keep = np.ones(n, dtype=bool)
     if n < 2:
@@ -2361,62 +2793,266 @@ def drop_copies(crop, codes):
     area = shapely.area(crop)
     key = np.round(np.column_stack([shapely.bounds(crop), area]), 3)
     _, inv, cnt = np.unique(key, axis=0, return_inverse=True, return_counts=True)
-    inv = np.asarray(inv).ravel()
-    same, other = 0.0, 0.0
+    order = np.argsort(np.asarray(inv).ravel(), kind="stable")          # (the rows of one group stand together, in file order)
+    same, other, ends = 0.0, 0.0, np.cumsum(cnt)
     for g in np.flatnonzero(cnt > 1):
-        idx = np.flatnonzero(inv == g)
-        seen = []
-        for i in idx:
-            twin = next((j for j in seen if shapely.equals(crop[i], crop[j])), None)
+        seen = []                                    # [a row of each different shape, its bytes, the classes it has]
+        for i in order[ends[g] - cnt[g]:ends[g]]:
+            raw = shapely.to_wkb(crop[i])
+            twin = next((x for x in seen if x[1] == raw), None) or next((x for x in seen if shapely.equals(crop[i], crop[x[0]])), None)
             if twin is None:
-                seen.append(i)
-            elif any(codes[j] == codes[i] and shapely.equals(crop[i], crop[j]) for j in seen):
+                seen.append((i, raw, {codes[i]}))
+            elif codes[i] in twin[2]:
                 keep[i] = False
                 same += float(area[i])
             else:
-                seen.append(i)
+                twin[2].add(codes[i])
                 other += float(area[i])
     return keep, same, other
 
 
-def overlap_inside(crop, workers=1):
-    """Area (m2) that polygons of the report share with each other, found the cheap way: a point inside each
-    polygon is looked up in the other polygons, and the shared area of every pair found is measured. It finds
-    copies, polygons inside others and large overlaps (a thin overlap along an edge can be missed), in a few
-    seconds for half a million polygons."""
-    n = len(crop)
-    if n < 2:
-        return 0.0
-    tree = STRtree(crop)
-    pts = shapely.point_on_surface(crop)
+CLASS_RANK = {CLOUD: 0, "282": 0, REMAIN: 1, HARVEST: 3}      # which class keeps land that two polygons share (the
+#                                           order of the post-processing tool); every other class: 2
 
-    def chunk(ix):
-        a, b = tree.query(pts[ix], predicate="within")
-        a = ix[a]
-        m = a != b
-        return a[m], b[m]
-    workers = max(1, min(workers, n // 20_000 + 1))
-    with ThreadPoolExecutor(workers) as ex:
-        got = list(ex.map(chunk, pc._chunks(n, workers, 4)))
-    a = np.concatenate([g[0] for g in got])
-    b = np.concatenate([g[1] for g in got])
-    if not len(a):
-        return 0.0
-    pairs = np.unique(np.column_stack([np.minimum(a, b), np.maximum(a, b)]), axis=0)
-    return float(shapely.area(shapely.intersection(crop[pairs[:, 0]], crop[pairs[:, 1]])).sum())
+
+class EarlierHarvest:
+    """The harvested polygons (82) of the report before, read when they are first needed. geoms() = the polygons in
+    area_crs, or None when the layer cannot be read."""
+
+    def __init__(self, path, class_field, area_crs, assume=None, code_map=None, workers=1, layer=None, others=()):
+        self.layer, self.others = layer, others
+        self.path, self.field, self.crs, self.assume = Path(path), class_field, area_crs, assume
+        self.map, self.workers, self._geoms, self._tree, self._read = code_map or {}, workers, None, None, False
+
+    def geoms(self):
+        if not self._read:
+            self._read = True
+            try:
+                with reading_layer(self.path, self.layer, others=self.others):
+                    self._geoms = self._read_now()
+            except Exception:
+                self._geoms = None
+        return self._geoms
+
+    def _read_now(self):
+        pc.tick(f"reading the harvested land of the report before ({self.path.name})")
+        n = int(pc.vector_info(self.path).get("features") or 0)
+        k = plan_parts(self.path, n)[0]
+        step, got = math.ceil(n / k) if k > 1 else None, []
+        for p in range(k):
+            g, row, data, _ = read_polygons(self.path, [self.field], self.crs, "report before", self.assume,
+                                            self.workers, part=None if step is None else (p * step, step))
+            codes = [class_code(v) for v in np.asarray(data[0], dtype=object)]
+            h = np.array([self.map.get(c, c) == HARVEST for c in codes], dtype=bool)
+            got.append(g[h[row]] if len(g) else g)
+        return np.concatenate(got)
+
+    def with_land_of(self, older):
+        """This harvest and the harvested land of `older` that is not in it, as one EarlierHarvest."""
+        mine, more = self.geoms(), older.geoms()
+        if mine is None or more is None:
+            return older if mine is None else self
+        a, b = STRtree(mine).query(more, predicate="intersects") if len(mine) else np.zeros((2, 0), dtype=int)
+        cut = more.copy()
+        for i in np.unique(a):
+            cut[i] = shapely.difference(more[i], shapely.union_all(mine[b[a == i]]))
+        cut = pc.polys_only(cut)
+        out = copy.copy(self)
+        out._geoms, out._tree, out._read = np.concatenate([mine, cut[shapely.area(cut) > pc.NOISE_M2]]), None, True
+        return out
+
+    def tree(self):
+        if self._tree is None and self.geoms() is not None:
+            self._tree = STRtree(self._geoms)
+        return self._tree
+
+    def shared(self, g):
+        """The land of the polygons g that was harvested before: one shape per pair, without hairlines."""
+        tree = self.tree()
+        if tree is None or not len(g) or not len(self._geoms):
+            return np.zeros(0, dtype=object)
+
+        def chunk(ix):
+            a, b = tree.query(g[ix], predicate="intersects")
+            hit = pc.relate(g[ix][a], self._geoms[b], "2********")
+            x = shapely.get_parts(shapely.intersection(g[ix][a[hit]], self._geoms[b[hit]]))
+            return x[shapely.area(x) > pc.NOISE_M2]
+        with ThreadPoolExecutor(max(1, self.workers)) as ex:
+            return np.concatenate(list(ex.map(chunk, pc._chunks(len(g), self.workers, 8))))
+
+
+def settle_overlaps(crop, codes, earlier=None, workers=1, least=0.0):
+    """Land that lies in two or more polygons of the report, counted once: (polygons, facts or None). codes = the
+    class of each polygon as text. Same class: the first polygon keeps it. Different classes: cloud, then remaining
+    cane (81), then any other class, then harvested (82); but land that was harvested in the report before
+    (earlier = EarlierHarvest) stays 82. Nothing is touched when the shared land is less than `least` m2 in all.
+    facts (m2) = {'double', 'same', 'other', 'kept', 'pairs', 'fight' (harvested against another class)}."""
+    if len(crop) < 2:
+        return crop, None
+    pairs = pc._real_overlaps(crop, pc.NOISE_M2, workers=workers)
+    if not len(pairs):
+        return crop, None
+    a, b = pairs[:, 0], pairs[:, 1]
+    both = shapely.area(shapely.intersection(crop[a], crop[b]))
+    if both.sum() < least:
+        return crop, None
+    codes = np.asarray(codes, dtype=object)
+    same = codes[a] == codes[b]
+    out, kept = crop.copy(), 0.0
+    fight = np.flatnonzero(~same & ((codes[a] == HARVEST) | (codes[b] == HARVEST)))
+    tree = earlier.tree() if earlier is not None and len(fight) else None
+    if tree is not None:
+        for i, j in pairs[fight]:
+            other = j if codes[i] == HARVEST else i
+            land = shapely.union_all(pc.polys_only(shapely.intersection(crop[i], crop[j])))
+            hit = tree.query(land, predicate="intersects")
+            if len(hit):
+                old = shapely.union_all(pc.polys_only(shapely.intersection(
+                    land, shapely.union_all(earlier.geoms()[hit]))))
+                if old.area > pc.NOISE_M2:
+                    out[other] = shapely.difference(out[other], old)
+                    kept += old.area
+    src, lose = out.copy(), {}
+    rank = [CLASS_RANK.get(c, 2) for c in codes]
+    for i, j in pairs:
+        win, less = (i, j) if (rank[i], i) <= (rank[j], j) else (j, i)
+        lose.setdefault(int(less), []).append(int(win))
+    for k, wins in lose.items():
+        out[k] = shapely.difference(src[k], shapely.union_all(src[wins]))
+    double = float(shapely.area(crop).sum() - shapely.area(out).sum())
+    keep = shapely.area(out) > 0
+    return out, {"double": double, "same": float(both[same].sum()), "other": float(both[~same].sum()), "kept": kept,
+                 "fight": float(both[fight].sum()),
+                 "pairs": len(pairs), "keep": keep}
+
+
+def class_codes(raw, code_map=None):
+    """The class of every row as it is counted: known words as codes, no class = remaining cane."""
+    read = {}
+    for t in (code_text(v) for v in raw):
+        if t not in read:
+            c = class_code(t)
+            c = REMAIN if c == NO_VALUE else c
+            read[t] = (code_map or {}).get(c, c)
+    return [read[code_text(v)] for v in raw]
+
+
+def overlaps_between_parts(report, class_field, area_crs, assume, workers, code_map, step, least):
+    """For a report that is read in parts: its polygons that share land with another one, found over the whole file.
+    First the boxes of all polygons (small), then the shapes of those whose boxes overlap, near ones together and at
+    most `step` at a time. Returns (mask of these rows, groups of feature ids, settle): the rows of a group are
+    counted together after the parts, so no overlap lies between two groups; settle = the shared land without exact
+    copies is at least `least` m2 (settle_overlaps leaves less than that untouched)."""
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        fids, b = pyogrio.read_bounds(str(report), **pc.layer_kw(report))
+    fids, b = np.asarray(fids), np.asarray(b, dtype=float).reshape(4, -1)
+    mask = np.zeros(len(fids), dtype=bool)
+    ok = np.flatnonzero(np.isfinite(b).all(axis=0))
+    if len(ok) < 2:
+        return mask, [], False
+    boxes = shapely.box(*b[:, ok])
+    tree, pairs = STRtree(boxes), []
+    for k in range(0, len(ok), 100_000):
+        i, j = tree.query(boxes[k:k + 100_000])
+        i = i + k
+        sel = i < j
+        i, j = ok[i[sel]], ok[j[sel]]
+        hit = (np.minimum(b[2, i], b[2, j]) > np.maximum(b[0, i], b[0, j])) & \
+            (np.minimum(b[3, i], b[3, j]) > np.maximum(b[1, i], b[1, j]))
+        pairs.append(np.stack([i[hit], j[hit]], 1))
+    del tree, boxes
+    pairs = np.concatenate(pairs)
+    if not len(pairs):
+        return mask, [], False
+    x, y = (b[0] + b[2]) / 2, (b[1] + b[3]) / 2                       # near pairs together: strips, then along the strip
+    n_strips = max(1, int(math.sqrt(len(ok) / max(step, 1)) * 4))
+    x0, x1 = np.nanmin(x[ok]), np.nanmax(x[ok])
+    strip = np.floor((x[pairs[:, 0]] - x0) / max(x1 - x0, 1e-12) * n_strips)
+    pairs = pairs[np.lexsort((y[pairs[:, 0]], strip))]
+    shared, todo = {}, [pairs]                                      # (row, row) -> shared m2; 0 for an exact copy
+    while todo:
+        some = todo.pop()
+        rows = np.unique(some)
+        if len(rows) > step and len(some) > 1:
+            todo += [some[len(some) // 2:], some[:len(some) // 2]]
+            continue
+        g, r, data, _ = read_polygons(report, [class_field], area_crs, "report", assume, workers, part=fids[rows], counts={})
+        hits = pc._real_overlaps(g, pc.NOISE_M2, workers=workers)
+        if len(hits):
+            c = np.array(class_codes(np.asarray(data[0], dtype=object), code_map), dtype=object)
+            p, q = hits[:, 0], hits[:, 1]
+            land = shapely.area(shapely.intersection(g[p], g[q]))
+            copy_ = (c[r[p]] == c[r[q]]) & shapely.equals(g[p], g[q])
+            got = {}
+            for i, j, m2 in zip(rows[r[p]].tolist(), rows[r[q]].tolist(), np.where(copy_, 0.0, land).tolist()):
+                if i != j:
+                    got[(min(i, j), max(i, j))] = got.get((min(i, j), max(i, j)), 0.0) + m2
+            shared.update(got)
+    first = {}                                                      # groups of rows that hang together
+
+    def root(i):
+        while first.setdefault(i, i) != i:
+            first[i] = first[first[i]]
+            i = first[i]
+        return i
+    for i, j in shared:
+        i, j = root(i), root(j)
+        first[max(i, j)] = min(i, j)
+    together = {}
+    for i in sorted(first):
+        together.setdefault(root(i), []).append(i)
+    groups, room = [], 0
+    for rows in together.values():
+        if not groups or room + len(rows) > step:
+            groups.append([])
+            room = 0
+        groups[-1].extend(rows)
+        room += len(rows)
+    mask[list(first)] = True
+    return mask, [fids[np.sort(g)] for g in groups], sum(shared.values()) >= least
+
+
+def area_column(report):
+    """(field, unit) of the area column the tools write (area_ac, area_rai ...) in a report; None without one."""
+    names = [str(n) for n in pc.vector_info(report).get("fields", [])]
+    hit = [(n, u) for n in names for u in pc.UNITS if n.casefold() == u.field]
+    return hit[0] if len(hit) == 1 else None
+
+
+def check_rows(n, what):
+    """Stop when a sheet would need more rows than Excel has."""
+    pc.check_excel_rows(n, what, 10)
+
+
+def unit_centres(parts, unit, n):
+    """The centre point of every unit: the centres of its polygons, weighted by their areas."""
+    if not len(parts):
+        return np.zeros((n, 2))
+    w, xy = shapely.area(parts), shapely.get_coordinates(shapely.centroid(parts))
+    whole = np.maximum(np.bincount(unit, weights=w, minlength=n), 1e-12)
+    return np.column_stack([np.bincount(unit, weights=w * xy[:, j], minlength=n) / whole for j in (0, 1)])
 
 
 def compute_report(boundary, fields, report, class_field, area_crs, unit, workers=1, notes=None, assume=None,
-                   code_map=None, fl=None):
+                   code_map=None, fl=None, earlier=None, compare=True, sure=None):
     """Areas of the report per unit and code, in the unit. Returns dict with values {key: {code: area}},
     outside {code: area}, totals {code: area}, codes (as found in the file), counts. The report is read in
     as many parts as the free memory asks for (plan_parts); the areas of the parts are added up.
     fl = the fields (prepare_fields), optional: the same crop polygons are then also assigned to the fields
     (fvalues {(id,): {code: area}}, foutside {code: area}); with fl['want_levels'] every field also gets the
-    boundary unit holding the largest share of its area (fl['units'])."""
+    boundary unit holding the largest share of its area (fl['units']).
+    A row without a class counts as remaining cane (81); known words are read as their codes (class_code); land in
+    two polygons is counted once (settle_overlaps). earlier = EarlierHarvest of the report before: 'back' is then the
+    land harvested there that this report shows with another class, per unit, and 'seen' the share of it that lies in
+    this report at all (not looked for with compare=False). sure = EarlierHarvest of an older report: 'back_sure' is the
+    same as 'back' for its land alone."""
     pc.tick("reading the boundary layer")
+    shared_units = {}
     bparts, bunit, keys, overlap_m2, nfeat = boundary_units(boundary, fields, area_crs, workers, notes,
-                                                            assume.get("boundary") if assume else None)
+                                                            assume.get("boundary") if assume else None, shared_units,
+                                                            fl["id_cols"] if fl is not None and fl.get("same_layer") else None)
+    check_rows(len(keys), "units")
     n_f = len(fl["ids"]) if fl is not None else 0
     finside, foutside = np.zeros((n_f, 0)), np.zeros(0)
     if fl is not None and fl.get("want_levels"):
@@ -2443,16 +3079,56 @@ def compute_report(boundary, fields, report, class_field, area_crs, unit, worker
     outside = np.zeros(0)
     totals = np.zeros(0)
     counts, n_crop = {}, 0
-    dup_same = dup_other = shared = 0.0
-    for k in range(n_parts):
-        part = None if step is None else (k * step, step)
-        crop, crow, data, _ = read_polygons(report, [class_field], area_crs, "report",
+    if fl is not None:
+        check_rows(n_f, "fields")
+    dup_same, over = 0.0, {"double": 0.0, "same": 0.0, "other": 0.0, "kept": 0.0, "pairs": 0, "fight": 0.0}
+    empty, words, stale = [0, 0.0], {}, 0            # rows without a class (count, m2); words read as codes; area column
+    column = area_column(report)
+    own, one_by_one = [0.0, 0], 0.0                  # sum of the area column and its rows; area of all polygons, one by one (m2)
+    ellipsoid = [0.0, 0.0]                           # area of the counted crop on the ellipsoid (None: not known) and on the map (m2)
+    back, back_out = np.zeros((len(keys), 2)), np.zeros(2)              # (of `earlier`, of `sure`)
+    old_pts = old_area = seen = None
+    least = 0.5 * 10 ** -unit.decimals * unit.m2
+    shares, groups, settle = None, [], True
+    if n_parts > 1:                           # polygons that share land can lie in two parts: they are counted at the end
+        pc.tick("looking for polygons of the report that share land")
+        shares, groups, settle = overlaps_between_parts(report, class_field, area_crs, assume.get("report") if assume else None,
+                                                        workers, code_map, step, least)
+    for k in range(n_parts + len(groups)):
+        again = k >= n_parts                  # (these rows were read before: only their land is counted now)
+        part = groups[k - n_parts] if again else None if step is None else (k * step, step)
+        crop, crow, data, _ = read_polygons(report, [class_field] + ([column[0]] if column else []), area_crs, "report",
                                             assume.get("report") if assume else None, workers, notes,
-                                            part=part, counts=counts)
+                                            part=part, counts={} if again else counts)
         raw = np.asarray(data[0], dtype=object) if len(data) else np.array([], dtype=object)
-        row_codes = [code_text(v) for v in raw]
+        row_area = np.bincount(crow, weights=shapely.area(crop), minlength=len(raw)) if len(crow) else np.zeros(len(raw))
+        texts = [code_text(v) for v in raw]
+        read = {t: class_code(t) for t in set(texts)}
+        row_codes = [read[t] for t in texts]
+        for t, c in read.items():
+            if c != t and not again:
+                rows = np.array([x == t for x in texts])
+                old = words.setdefault(t, [c, 0.0])
+                old[1] += float(row_area[rows].sum())
+        blank = np.array([t == NO_VALUE for t in texts], dtype=bool) & (row_area > 0)
+        if blank.any() and not again:
+            empty[0] += int(blank.sum())
+            empty[1] += float(row_area[blank].sum())
+        row_codes = [REMAIN if c == NO_VALUE else c for c in row_codes]
+        if column and not again:
+            try:
+                col = np.asarray(data[1], dtype=float) * column[1].m2
+                gap = np.abs(col - row_area)
+                stale += int(((row_area > 0) & (gap > 0.01 * row_area) & (gap > 0.01 * pc.ACRE_M2)).sum())
+                has = np.isfinite(col)
+                own, one_by_one = [own[0] + float(col[has].sum()) / column[1].m2, own[1] + int(has.sum())], one_by_one + float(row_area.sum())
+            except (TypeError, ValueError):
+                pass
         if code_map:
             row_codes = [code_map.get(c, c) for c in row_codes]
+        if shares is not None and not again and len(crow):
+            alone = ~shares[k * step + crow]
+            crop, crow = crop[alone], crow[alone]
         new = sorted(set(row_codes) - set(cidx), key=natural_key)
         if new:                                           # a code first seen in this part: one more column
             for c in new:
@@ -2465,12 +3141,16 @@ def compute_report(boundary, fields, report, class_field, area_crs, unit, worker
                 finside = np.hstack([finside, np.zeros((n_f, len(new)))])
                 foutside = np.concatenate([foutside, np.zeros(len(new))])
         codes = np.array([cidx[row_codes[r]] for r in crow], dtype=np.int64) if len(crow) else np.zeros(0, np.int64)
-        keep, d_same, d_other = drop_copies(crop, codes)
+        keep, d_same, _ = drop_copies(crop, codes)
         dup_same += d_same
-        dup_other += d_other
         if not keep.all():
             crop, codes = crop[keep], codes[keep]
-        shared += overlap_inside(crop, workers)
+        crop, facts = settle_overlaps(crop, np.array(found, dtype=object)[codes] if len(codes) else [], earlier, workers,
+                                      least if not again else 0.0 if settle else math.inf)
+        if facts:
+            for name in over:
+                over[name] += facts[name]
+            crop, codes = crop[facts["keep"]], codes[facts["keep"]]
         if k == 0:
             many = "" if n_parts == 1 else f" in part 1 of {n_parts}"
             pc.tick(f"{pc.plural(len(crop), 'crop polygon')}{many} and "
@@ -2484,13 +3164,25 @@ def compute_report(boundary, fields, report, class_field, area_crs, unit, worker
             foutside += fo
         if len(crop):
             np.add.at(totals, codes, shapely.area(crop))
+            if compare:                                   # (an earlier report that is counted again needs no notes)
+                more = pc.ellipsoid_m2(crop, shapely.area(crop), area_crs) if ellipsoid[0] is not None else None
+                ellipsoid = [None if more is None else ellipsoid[0] + more, ellipsoid[1] + float(shapely.area(crop).sum())]
+        if compare and earlier is not None and earlier.geoms() is not None and len(earlier.geoms()) and len(crop):
+            pc.tick("comparing with the land harvested before")
+            if old_pts is None:
+                old_pts, old_area = shapely.point_on_surface(earlier.geoms()), shapely.area(earlier.geoms())
+                seen = np.zeros(len(old_pts), dtype=bool)
+            seen[STRtree(old_pts).query(crop, predicate="contains")[1]] = True
+            standing = crop[codes != cidx[HARVEST]] if HARVEST in cidx else crop
+            for j, old in enumerate((earlier, sure) if sure is not None else (earlier,)):
+                land = old.shared(standing)
+                bi, bo = assign_areas(land, np.zeros(len(land), np.int64), bparts, bunit, len(keys), 1, workers)
+                back[:, j] += bi[:, 0]
+                back_out[j] += bo[0]
         n_crop += int(len(crop))
         del crop, crow, data, raw, row_codes, codes, ins, out
-    note = pc.input_note("report", counts)
-    if note:
-        print(f"NOTE: {note}")
-        if notes is not None:
-            notes.append(note)
+    say_shapes("report", counts, notes if notes is not None else [])
+    n_crop -= counts.get("pieces", 0)                 # (a polygon of the file that the projection cut counts once)
     land = np.bincount(bunit, weights=shapely.area(bparts), minlength=len(keys)) if len(bparts) else np.zeros(len(keys))
     order = sorted(range(len(found)), key=lambda i: natural_key(found[i]))      # codes in natural order
     found = [found[i] for i in order]
@@ -2512,7 +3204,19 @@ def compute_report(boundary, fields, report, class_field, area_crs, unit, worker
             "outside": {c: float(outside[i]) * f for i, c in enumerate(found) if outside[i] != 0},
             "totals": {c: float(totals[i]) * f for i, c in enumerate(found)}, "codes": found,
             "n_crop": n_crop, "n_features": nfeat, "n_keys": len(keys), "all_keys": keys,
-            "overlap": overlap_m2 * f, "parts": n_parts, "dup_same": dup_same * f, "dup_other": dup_other * f, "shared": shared * f,
+            "overlap": overlap_m2 * f, "parts": n_parts, "dup_same": dup_same * f,
+            "over": {k: v * f if k != "pairs" else v for k, v in over.items()},
+            "unit_overlaps": [(a, b, m2 * f) for (a, b), m2 in shared_units.items()],
+            "empty": (empty[0], empty[1] * f), "words": {t: (c, m2 * f) for t, (c, m2) in words.items()},
+            "stale": stale, "area_column": column[0] if column else None,
+            "own_area": {"field": column[0], "unit": column[1].key, "sum": own[0], "rows": own[1]} if own[1] else None,
+            "one_by_one_m2": one_by_one, "ellipsoid": ellipsoid,
+            "land": {k: float(land[u]) for u, k in enumerate(keys)},
+            "centres": {k: tuple(xy) for k, xy in zip(keys, unit_centres(bparts, bunit, len(keys)).tolist())},
+            **{name: {**{k: float(back[u, j]) * f for u, k in enumerate(keys) if back[u, j] > 0},
+                      **({OUTSIDE_KEY: float(back_out[j]) * f} if back_out[j] * f > MIN_OUTSIDE else {})}
+               for j, name in enumerate(("back", "back_sure"))},
+            "seen": None if seen is None or not old_area.sum() else float(old_area[seen].sum() / old_area.sum()),
             "too_much": float(np.clip(inside.sum(axis=1) - land - pc.NOISE_M2, 0, None).sum()) * f}
 
 
@@ -2551,6 +3255,9 @@ def _field_lines(fvalues):
     return lines
 
 
+META_CELL = 30_000            # letters of one cell of the hidden sheet (Excel holds 32,767)
+
+
 def write_data_sheet(wb, meta, values, fvalues=None):
     """The very hidden sheet: meta rows, the per-unit numbers ('v' rows) and, with a field survey, the per-field
     numbers ('f' rows, after a 'fielddata' row). One checksum covers both; without field data the sheet is
@@ -2569,7 +3276,12 @@ def write_data_sheet(wb, meta, values, fvalues=None):
         meta["checksum"] = checksum(lines)
     ws.append([TOOL, str(version), "machine-readable copy for the next run; do not edit"])
     for k in sorted(meta):
-        ws.append(["meta", k, json.dumps(meta[k], ensure_ascii=True, sort_keys=True)])
+        text = json.dumps(meta[k], ensure_ascii=True, sort_keys=True)
+        if len(text) <= META_CELL:
+            ws.append(["meta", k, text])
+        else:                                 # longer than a cell can hold: in pieces, name#0001, name#0002 ...
+            for i in range(0, len(text), META_CELL // 2):         # (each piece is a JSON text of its own)
+                ws.append(["meta", f"{k}#{i // (META_CELL // 2) + 1:04d}", json.dumps(text[i:i + META_CELL // 2])])
     ws.append(["data", "key", "date", "code", "area"])
     for t in lines:              # text only (keys are JSON, areas repr): exact, never a formula
         ws.append(["v", *t])
@@ -2578,6 +3290,15 @@ def write_data_sheet(wb, meta, values, fvalues=None):
         for t in flines:
             ws.append(["f", *t])
     return ws
+
+
+def join_meta(meta):
+    """Put the pieces of long meta values (write_data_sheet) together, in place."""
+    pieces = {}
+    for k in [k for k in meta if "#" in k]:
+        pieces.setdefault(k.rpartition("#")[0], []).append((k, meta.pop(k)))
+    for k, got in pieces.items():
+        meta[k] = json.loads("".join(t for _, t in sorted(got)))
 
 
 def read_previous(path):
@@ -2591,16 +3312,18 @@ def read_previous_all(path):
     holds no field data)."""
     p = Path(path)
     if not p.is_file():
-        raise UserError(f"previous workbook not found: {p}")
+        raise NoHistory(f"previous workbook not found: {p}")
     if p.suffix.lower() not in (".xlsx", ".xlsm"):
         raise UserError(f"the previous workbook must be an .xlsx file written by this tool: {p.name}")
     try:
         wb = openpyxl.load_workbook(str(p), read_only=True, data_only=True)
     except Exception as e:
-        raise UserError(f"cannot open the previous workbook {p.name} ({str(e).splitlines()[0][:150]})")
+        raise NoHistory(f"cannot open the previous workbook {p.name} ({str(e).splitlines()[0][:150]})")
     try:
         if DATA_SHEET not in wb.sheetnames:
-            raise UserError(f"{p.name}: {NOT_OURS}. Give the workbook that this tool wrote for the previous report.")
+            raise NoHistory(f"{p.name}: {NOT_OURS}. It looks like a copy merged or saved again by hand. Give the "
+                            f"original workbook that this tool wrote for the previous report. (One workbook can hold "
+                            f"both the boundary and the field data: use --boundary and --fields together.)")
         rows = wb[DATA_SHEET].iter_rows(values_only=True)
         try:
             head = next(rows)
@@ -2624,6 +3347,7 @@ def read_previous_all(path):
                     continue
                 else:
                     raise ValueError("unexpected row")
+            join_meta(meta)
             if version > FIELD_FORMAT_VERSION:
                 raise UserError(f"{p.name} was written by a newer version of this tool (data format {version}); "
                                 f"use the newer tool")
@@ -2660,7 +3384,7 @@ def read_previous_all(path):
         except UserError:
             raise
         except Exception as e:
-            raise UserError(f"{p.name}: {NOT_OURS} (the hidden data sheet is damaged: {e}). Give the workbook that "
+            raise NoHistory(f"{p.name}: {NOT_OURS} (the hidden data sheet is damaged: {e}). Give the workbook that "
                             f"this tool wrote for the previous report.")
         labels = read_labels(wb, meta)
     finally:
@@ -2715,6 +3439,14 @@ def code_label(code, labels):
         if name is not None:
             best = name
     return best
+
+
+DEFAULT_CLASS_NAMES = {"232": "Cloud"}       # the class the post-processing tool writes with a cloud file
+
+
+def shown_name(code, labels):
+    """The name of a class: the one the user gave (code_label), else the default name, else None."""
+    return code_label(code, labels) or DEFAULT_CLASS_NAMES.get(code)
 
 
 def _dbf_distinct(path, field):
@@ -2782,9 +3514,11 @@ def distinct_values(path, field):
 
 
 def report_codes(report, class_field):
-    """Every class code of the report as text, in natural order (attributes only); [] when it cannot be read."""
+    """Every class code of the report as text, in natural order (attributes only; known words as their codes, no
+    class = 81); [] when it cannot be read."""
     try:
-        return sorted({code_text(v) for v in distinct_values(report, class_field)}, key=natural_key)
+        found = {class_code(v) for v in distinct_values(report, class_field)}
+        return sorted({REMAIN if c == NO_VALUE else c for c in found}, key=natural_key)
     except Exception:
         return []
 
@@ -2825,7 +3559,7 @@ def ask_code_map(report, class_field, prev_map=None, given=None):
         print(f"   Classes as in the previous workbook: {code_map_text(prev_map)}.")
         return dict(prev_map)
     codes = report_codes(report, class_field)
-    cand = [c for c in codes if c not in (REMAIN, HARVEST, NO_VALUE)]
+    cand = [c for c in codes if c not in (REMAIN, HARVEST)]
     if HARVEST in codes or not cand:
         return {}
     given = given or {}
@@ -2907,7 +3641,10 @@ class Table3:
                 self.left_out_area += sum(values[OUTSIDE_KEY].get(self.dates[-1], {}).values())
         self.keys = rows + ([OUTSIDE_KEY] if self.outside else [])
         self.values = values
-        self.other = {r["date"]: [c for c in r["codes"] if c not in (REMAIN, HARVEST)] for r in self.reports}
+        # classes other than 81 / 82 with a column of their own: only those of the latest report. In an earlier report such
+        # land (e.g. under cloud) was not harvested, so it is part of what remained; the hidden sheet keeps it by class.
+        self.other = {r["date"]: [c for c in r["codes"] if c not in (REMAIN, HARVEST)] if r is self.reports[-1] else []
+                      for r in self.reports}
 
     def level_cells(self, key, n=None):
         n = self.nl if n is None else n
@@ -2919,23 +3656,45 @@ class Table3:
         by = self.values.get(key, {}).get(d, {})
         return by.get(code, 0.0) if code is not None else sum(by.values())
 
+    def kept(self, decimals):
+        """[(row key, date, harvested in the report, harvested kept)] where a report shows less harvest than an
+        earlier one, by an area that shows at these decimals. Fewer decimals than usual are shown for the eye only:
+        the drop is looked for with the usual ones."""
+        decimals = max(decimals, default_decimals(self.unit))
+        out = []
+        for k in self.keys:
+            for d, top in zip(self.dates, so_far(self, k)):
+                now = self.at(k, d, HARVEST)
+                if round(top - now, decimals) > 0:
+                    out.append((k, d, now, top))
+        return out
+
+    def kept_sum(self):
+        """{date: area of harvest kept from earlier reports, over all rows}."""
+        out = dict.fromkeys(self.dates, 0.0)
+        for k in self.keys:
+            for d, top in zip(self.dates, so_far(self, k)):
+                out[d] += top - self.at(k, d, HARVEST)
+        return out
+
     shown_dec = None      # decimals shown in the workbook: set when the table is written (see numbers)
 
     def numbers(self, key):
         """Every number of one row: total, harvested per period, other codes, cumulative harvested.
-        With shown_dec set (the workbook's decimals), a period, a total or another class below zero that rounds to
+        Harvested so far never falls (so_far), so no period is below zero. With shown_dec set (the workbook's
+        decimals), a total or another class below zero that rounds to
         zero at those decimals is 0 (it would show as '-0.00'); harvested = the sum of the periods and remaining = total - harvested, at least
         0, exactly as the formulas of the workbook compute them."""
         last = self.dates[-1]
         total = self.at(key, last)
-        cum = [self.at(key, d, HARVEST) for d in self.dates]
+        cum = so_far(self, key)
         period = [c - (cum[i - 1] if i else 0.0) for i, c in enumerate(cum)]
         other = {(c, d): self.at(key, d, c) for d in self.dates for c in self.other[d]}
         if self.shown_dec is None:
             return {"total": total, "cum": cum, "period": period, "other": other, "harvested": cum[-1],
                     "remaining": total - cum[-1]}
         half = 0.5 * 10 ** -self.shown_dec
-        period = [0.0 if -half < p < 0 else p for p in period]
+        period = [max(0.0, p) for p in period]
         other = {c: 0.0 if -half < v < 0 else v for c, v in other.items()}     # (float noise of an overlay)
         total = 0.0 if -half < total < 0 else total
         run, cum = 0.0, []
@@ -2954,7 +3713,7 @@ class Table3:
             for c in self.other[d]:
                 text = self.labels.get((c, d))
                 if text is None:
-                    lab = code_label(c, self.labels)
+                    lab = shown_name(c, self.labels)
                     text = tr("on_date", name=class_name(lab) or c, d=dmy(d))
                 else:
                     name = label_name(text, d)
@@ -3828,7 +4587,7 @@ def dashboard_results(tab, titles, unit, area_crs, report_info, previous_name, c
     last = tab.dates[-1]
     others = {c: tot["other"][(c, last)] for c in tab.other[last]}
     return {"other": sum(others.values()),
-            "other_codes": [class_name(code_label(c, tab.labels)) or c for c, v in others.items() if v > 0],
+            "other_codes": [class_name(shown_name(c, tab.labels)) or c for c, v in others.items() if v > 0],
             "unit": {"text": unit_text(unit), "header": unit.header, "decimals": _VIEW["dec"],
                      "format": area_format(unit), "shown": _VIEW["dec"]},
             "by_level1_kinds": kinds, "top_level2_names": top2_names, "totals_at": totals_at,
@@ -3840,12 +4599,17 @@ def dashboard_results(tab, titles, unit, area_crs, report_info, previous_name, c
             "boundary": report_info["boundary"], "previous": previous_name, "projection": pc.crs_label(area_crs)}
 
 
+FORECAST_DAYS = 3650                  # a finish later than this many days is no estimate: the latest period had practically no harvest
+
+
 def forecast(res):
     """(days still needed, finish date 'DD-MM-YYYY') at the pace of the latest period, or None when it cannot
-    be said (one report, no harvest in the latest period, nothing left)."""
+    be said (one report, no harvest in the latest period or almost none: over FORECAST_DAYS to go, nothing left)."""
     pace = res["pace"][-1]
     eps = 0.5 * 10 ** -res["unit"]["decimals"]
     if pace is None or pace <= 0 or res["remaining"] < eps:
+        return None
+    if res["remaining"] / pace > FORECAST_DAYS:
         return None
     need = math.ceil(res["remaining"] / pace)
     d, m, y = (int(x) for x in res["dates"][-1].split("-"))
@@ -3899,7 +4663,7 @@ def key_findings(res):
         if fc:
             out.append(tr("k_forecast", days=n_days(fc[0]), d=fc[1]))
         elif R >= 0.5 * 10 ** -dec:
-            out.append(tr("k_stopped"))
+            out.append(tr("k_almost" if p > 0 else "k_stopped"))
     kinds = level1_kinds(res)
     units = [r for r, k in zip(res["by_level1"], kinds) if k == "unit" and r[3] > 0]
     if len(units) >= 2 and R > 0:
@@ -3922,10 +4686,6 @@ def key_findings(res):
                       v1="is" if done == 1 else "are", low=low, v2="is" if low == 1 else "are"))
     if res["other"] > 0:
         out.append(tr("k_other", v=ar(res["other"]), u=u, codes=", ".join(res["other_codes"][:3])))
-    neg = sum(1 for v in res["period"] if round(v, dec) < 0)
-    if neg:
-        out.append(tr("k_negative", n=tr("period" if neg == 1 else "periods", n=f"{neg:,}"),
-                      st=sheet_name("sheet_stats")))
     return out
 
 
@@ -4438,7 +5198,11 @@ def _fill_cached(path, cache, tmp):
 def temp_path(out, pid=None):
     """The hidden temporary file a workbook is saved to before it replaces `out` (same folder)."""
     out = Path(out)
-    return out.with_name(f".{out.stem}.tmp{os.getpid() if pid is None else pid}.xlsx")
+    pid = os.getpid() if pid is None else pid
+    most, count = pc.one_name(out)                       # a short name when the path or the name is nearly too long
+    if pc.WINDOWS and len(str(out)) + 24 > pc.WINDOWS_PATH or count(out.name) + 24 > most:
+        return out.with_name(f"~{pid}{'_th' if out.stem.endswith('_th') else ''}.xlsx")
+    return out.with_name(f".{out.stem}.tmp{pid}.xlsx")
 
 
 def remove_temp(tmp):
@@ -4452,10 +5216,41 @@ def remove_temp(tmp):
             pass
 
 
+def _save(wb, tmp):
+    """wb.save. openpyxl writes every sheet to the temporary folder of the computer first. When that write fails (no space
+    left), its half-written sheet is closed only when Python clears it away, and that prints a traceback of its own, even
+    after the last line of the run: it is cleared here, quietly, and the reason is said in plain words."""
+    try:
+        wb.save(str(tmp))
+        return
+    except Exception as e:
+        hook, sys.unraisablehook = sys.unraisablehook, lambda *a: None
+        try:
+            t = e.__traceback__
+            while t is not None:                             # (not this function: it is still running)
+                if t.tb_frame is not sys._getframe():
+                    t.tb_frame.clear()
+                t = t.tb_next
+            gc.collect()
+        finally:
+            sys.unraisablehook = hook
+        text, folder = f"{type(e).__name__}: {e}", tempfile.gettempdir()
+        if type(e).__name__ != "SerialisationError" and not (isinstance(e, OSError) and str(e.filename or "").startswith(folder)):
+            raise
+        try:
+            left = shutil.disk_usage(folder).free
+        except OSError:
+            left = None
+        if not re.search(r"ENOSPC|EFBIG|EDQUOT|[Nn]o space left|[Ff]ile too large", text) and (left is None or left > 1 << 20):
+            raise
+    raise UserError(f"the disk of the temporary folder {folder} is full, so the workbook could not be written (nothing was "
+                    f"replaced). Free some space there, then run it again")
+
+
 def save_temp(wb, tmp):
     """Save the workbook complete (formula results filled in, package tested) to the temporary file tmp."""
     try:
-        wb.save(str(tmp))
+        _save(wb, tmp)
         fill_cached(tmp, getattr(wb, "_cached_values", None))
         with zipfile.ZipFile(tmp) as z:                  # the saved file is a complete package
             bad = z.testzip()
@@ -4511,7 +5306,10 @@ def load_last_run():
 
 
 # ---------------------------------------------------------------- run
-def resolve_class_field(report, class_field=None):
+def resolve_class_field(report, class_field=None, code_map=None):
+    """The field with the classes of a report: the one that was chosen, else by the one rule of all tools (pc.class_field).
+    code_map = other codes are chosen as the classes."""
+    who = f"the report {Path(report).name}"
     names = [str(n) for n in pc.vector_info(report).get("fields", [])]
     if class_field:
         if class_field in names:
@@ -4519,13 +5317,14 @@ def resolve_class_field(report, class_field=None):
         low = [n for n in names if n.casefold() == class_field.casefold()]
         if len(low) == 1:
             return low[0]
-        raise UserError(f"the report {Path(report).name} has no field '{class_field}'; its fields: "
-                        + (", ".join(names) or "none"))
-    low = [n for n in names if n.casefold() == "predicted"]
-    if len(low) == 1:
-        return low[0]
-    raise UserError(f"the report {Path(report).name} has no field 'predicted'; choose the class field with "
-                    f"--class-field (its fields: {', '.join(names) or 'none'})")
+        raise UserError(f"{who} has no field '{class_field}'; its fields: " + (", ".join(names) or "none"))
+    name, how = pc.class_field(report, must=True, other_codes=bool(code_map), keep=True)
+    if name is None:
+        raise pc.no_class_field(who, report)
+    pc.say_class_field(who, name, how)
+    if how == "own" and not code_map:
+        pc.say_unused_classes(who, report, name)
+    return name
 
 
 def check_levels(levels, boundary):
@@ -4534,7 +5333,11 @@ def check_levels(levels, boundary):
         raise UserError("choose at least one level field")
     seen = set()
     for lv in levels:
-        f = lv["field"]
+        f = match_field(lv["field"], names) or lv["field"]
+        if f != lv["field"]:
+            pc.fixed(f"the boundary layer {Path(boundary).name} has no field '{lv['field']}'",
+                     f"its field '{f}' is used (the same name in another case or cut to 10 letters)")
+            lv["field"] = f
         if f not in names:
             raise UserError(f"the boundary layer {Path(boundary).name} has no field '{f}'; its fields: "
                             + ", ".join(names))
@@ -4548,24 +5351,703 @@ def crs_text(crs):
     return f"EPSG:{crs.to_epsg()}" if crs.to_epsg() else crs.to_wkt()
 
 
-def check_previous(meta, levels, unit, area_crs, date, boundary):
-    """The previous workbook must match: the same level fields, unit and projection; a new, later date."""
+_META = {}               # workbook (path, size, time) -> what its hidden sheet says (peek_meta)
+
+
+def peek_meta(path):
+    """The settings stored in a workbook of this tool, with the area per class of its last report (class_totals), or
+    None for any other file."""
+    p = Path(path)
+    try:
+        st = p.stat()
+        key = (str(p.resolve()), st.st_size, st.st_mtime_ns)
+        if key not in _META:
+            _META[key] = None
+            if made_by_this_tool(p):
+                m, values, _, _ = read_previous_all(p)
+                sums, d = {}, last_report(m)["date"]
+                for v in values.values():
+                    for c, a in v.get(d, {}).items():
+                        sums[c] = sums.get(c, 0.0) + a
+                _META[key] = dict(m, class_totals=sums)
+        return _META[key]
+    except (UserError, OSError):
+        return None
+
+
+def days_between(a, b):
+    return (dt.date.fromisoformat(b) - dt.date.fromisoformat(a)).days
+
+
+def last_report(meta):
+    return max(meta["reports"], key=lambda x: x["date"])
+
+
+def unique_folders(*paths):
+    """The folders of these files that exist, each once."""
+    out = []
+    for p in paths:
+        d = Path(pc.original(p)).resolve().parent if p else None      # (never the folder of an unpacked copy)
+        if d is not None and d.is_dir() and d not in out:
+            out.append(d)
+    return out
+
+
+def find_workbooks(folders, skip=(), fields=None):
+    """The workbooks of this tool in some folders: [(path, meta)], newest report first. Two files with the same
+    numbers (the English and the Thai workbook of one run, a copy) are one. fields = only those with these levels."""
+    skip = {Path(p).resolve() for p in skip}
+    out, seen, t0 = [], set(), time.time()
+    for d in folders:
+        files = [p for p in d.glob("*.xlsx") if not p.name.startswith("~$") and p.resolve() not in skip]
+        for p in sorted(files, key=lambda p: -p.stat().st_mtime)[:SEARCH_FILES]:
+            if time.time() - t0 > SEARCH_SECONDS:
+                break
+            m = peek_meta(p)
+            if not m or not m["reports"] or (fields is not None and
+                                             not same_levels([x["field"] for x in m["levels"]], fields)):
+                continue
+            key = (m.get("checksum"), tuple(sorted(r["date"] for r in m["reports"])))
+            if key not in seen:
+                seen.add(key)
+                out.append((p, m))
+    return sorted(out, key=lambda x: (last_report(x[1])["date"], x[0].name), reverse=True)
+
+
+def layer_name(path):
+    """The layer that is read of a GeoPackage; None for a file that is one layer."""
+    if Path(path).suffix.lower() != ".gpkg":
+        return None
+    name = pc.layer_kw(path).get("layer")
+    if name:
+        return name
+    names = pc.list_layers(path)
+    names = pc.polygon_layers(names) or names
+    return names[0][0] if len(names) == 1 else None
+
+
+def entry_layer(entry):
+    """The layer name stored for a report, or None (one layer in the file, or not known: an older workbook)."""
+    return (entry.get("file") or {}).get("layer") or entry.get("layer")
+
+
+_PLACED = {}             # earlier layers of this run -> what is corrected when they are read (settle_earlier)
+
+
+@contextlib.contextmanager
+def reading_layer(path, layer=None, choose=True, others=()):
+    """Inside, the file of an earlier report is read with its own layer, also when another input of the run is another
+    layer of the same file; afterwards everything is as before. others = the inputs of the run [(path, what)] that show
+    where the layer must lie (settle_earlier)."""
+    key = pc._layer_key(path)
+    old = _take_input(key)
+    try:
+        if choose:
+            pc.choose_layer(path, layer, "earlier report", "--report-layer")
+        if others:
+            settle_earlier(path, others)
+        yield
+    finally:
+        _take_input(key)
+        _give_input(key, old)
+
+
+def _input_stores():
+    return pc._LAYERS, pc._LAYER_ROLE, pc._STRAY, pc._CRS_FIX, pc._ENC
+
+
+def _take_input(key):
+    """Take out what the shared part remembers about an input file, so that the file is read as it is."""
+    kept = [d.pop(key, None) for d in _input_stores()] + [key in pc._SWAP]
+    pc._SWAP.discard(key)
+    return kept
+
+
+def _give_input(key, kept):
+    for d, v in zip(_input_stores(), kept):
+        if v is not None:
+            d[key] = v
+    if kept[-1]:
+        pc._SWAP.add(key)
+
+
+def settle_earlier(path, others):
+    """An earlier report whose coordinate system is missing or cannot be right (metres said to be degrees, latitude and
+    longitude exchanged, the neighbouring UTM zone) is put right by the checks every input gets (pc.settle_crs, with its
+    FIXED line), against the inputs of this run. A layer that lies on them already is left alone; one that fits nowhere
+    too: reading it then stops with the reason."""
+    key = pc._layer_key(path)
+    sig = (key, pc.layer_kw(path).get("layer"), str(file_sig(path)))
+    if sig not in _PLACED:
+        _PLACED[sig] = None
+        near = [(Path(q), what) for q, what in others if pc._layer_key(q) != key]
+        box = lambda p: pc.lonlat_box(layer_crs(p), layer_bounds(p)) if layer_crs(p) and layer_bounds(p) else None   # noqa: E731
+        boxes, crs, b = [x for x in (box(q) for q, _ in near) if x], layer_crs(path), layer_bounds(path)
+        if boxes and b and not (crs and pyproj.CRS(crs).is_geographic == pc._is_degrees(b)
+                                and any(pc._meet(box(path), x) for x in boxes)):
+            kept = {pc._layer_key(q): _take_input(pc._layer_key(q)) for q, _ in near}
+            for k, v in kept.items():                 # (remembered: settle_crs forgets what was fixed and looks again)
+                _give_input(k, v)
+            mine = [d.get(key) for d in _input_stores()[:2]]
+            try:
+                with only_important():
+                    pc.settle_crs(near + [(Path(path), "earlier report")])
+                _PLACED[sig] = [None, None] + [d.get(key) for d in _input_stores()[2:]] + [key in pc._SWAP]
+            finally:
+                _take_input(key)
+                _give_input(key, mine + [None] * 4 + [False])
+                for k, v in kept.items():
+                    _take_input(k)
+                    _give_input(k, v)
+    if _PLACED[sig]:
+        _give_input(key, _PLACED[sig])
+
+
+def same_file(a, b):
+    """True when two stored file signatures are of one content (the fingerprint when both have it). Two layers of one
+    GeoPackage are two reports."""
+    a, b = a or {}, b or {}
+    if a.get("layer") and b.get("layer") and a["layer"] != b["layer"]:
+        return False
+    if a.get("hash") and b.get("hash"):
+        return a["hash"] == b["hash"]
+    return a.get("name") == b.get("name") and a.get("size") == b.get("size")
+
+
+def total_m2(report, meta):
+    return (report.get("total") or 0.0) * pc.get_unit(meta["unit"]).m2
+
+
+def swapped_twin(previous, meta, fields, out):
+    """The two workbooks of a report (boundary rows, field rows) are easily mixed up. When the one given has other
+    levels than this run, the workbook in the same folder that has them and ends on the same report date:
+    (path, what read_previous_all gives, sure, gap in m2). sure = made from the same report file, or from one with
+    the same total area; else the two were made from different versions of the report. None when there is none, or
+    when more than one is as good."""
+    if same_levels([x["field"] for x in meta["levels"]], fields):
+        return None
+    last = last_report(meta)
+    found = []
+    for p, m in find_workbooks([previous.parent], (previous, out), fields):
+        end = last_report(m)
+        if end["date"] != last["date"]:
+            continue
+        a, b = total_m2(end, m), total_m2(last, meta)
+        file = same_file(end.get("file"), last.get("file"))
+        found.append((0 if file else 1 if abs(a - b) <= CHECK_TOL_REL * max(a, b) else 2, p, a - b))
+    if not found:
+        return None
+    best = min(x[0] for x in found)
+    found = [x for x in found if x[0] == best]
+    if len(found) != 1:
+        return None
+    return found[0][1], read_previous_all(found[0][1]), best < 2, abs(found[0][2])
+
+
+def unit_lines():
+    """{how the first line of a sheet with a table begins: the key of the area unit it names}, in both languages."""
+    line = {}
+    for key in ("stats_line", "f_line1", "f_line1_two"):
+        for i, t in enumerate(TEXTS[key]):
+            head = t.split("{d}")[0]
+            for u in pc.UNITS:
+                line[head.format(u=TEXTS[f"unit_{u.key}"][i])] = u.key
+    return line
+
+
+def shown_harvest(path):
+    """The harvested area of each period as the tables of a workbook show it, also when its hidden sheet is gone:
+    [(unit, room, {date: area}, [(cells before the first period, {date: area}) of each row])] of the tables with the most report
+    dates; room = what rounding to the shown decimals can change in one column (half a unit of the last decimal in every
+    row). A table without its unit line, its totals row or its numbers is left out; [] when the file cannot be read."""
+    rx = [re.compile(re.escape(t.format(d="@")).replace("@", r"(\d{2}-\d{2}-\d{4})")) for t in TEXTS["h_period"]]
+    number = lambda v: isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)          # noqa: E731
+    line, out = unit_lines(), []
+    try:
+        wb = openpyxl.load_workbook(str(path), read_only=True, data_only=True)
+        for ws in wb.worksheets:
+            unit, days, dec, top = None, {}, None, 0
+            for top, row in enumerate(ws.iter_rows(max_row=12), 1):
+                if days:                                                    # (the first row under the titles: its decimals)
+                    fmt = str(getattr(row[min(days)], "number_format", "") or "") if min(days) < len(row) else ""
+                    dec = len((re.search(r"\.(0+)", fmt) or [0, ""])[1]) if "0" in fmt else None
+                    break
+                texts = [c.value.strip() if isinstance(c.value, str) else "" for c in row]
+                unit = unit or next((u for t in texts for h, u in line.items() if t.startswith(h)), None)
+                days = {i: dt.datetime.strptime(m.group(1), "%d-%m-%Y").date().isoformat()
+                        for i, t in enumerate(texts) for m in [next((m for r in rx for m in [r.fullmatch(t)] if m), None)] if m}
+            if not days or not unit:
+                continue
+            rows = [[r[:max(1, min(days))]] + [r[i] if i < len(r) else None for i in days] for r in ws.iter_rows(min_row=top, values_only=True) if r]
+            end = max((k for k, r in enumerate(rows) if str(r[0][0] or "").strip() in TEXTS["totals"]), default=None)
+            if end is None:
+                continue
+            body, got = [r for r in rows[:end] if any(v is not None for v in (r[0][0], *r[1:]))], {}
+            for j, d in enumerate(days.values(), 1):
+                if number(rows[end][j]):
+                    got[d] = float(rows[end][j])
+                elif body and all(number(r[j]) for r in body):              # (a formula that was never calculated)
+                    got[d] = float(sum(r[j] for r in body))
+            dec = pc.excel_decimals(pc.get_unit(unit)) if dec is None else dec
+            out.append((unit, 0.5 * 10 ** -dec * len(body), len(days), got,
+                        [(r[0], {d: float(v) for d, v in zip(days.values(), r[1:]) if number(v)}) for r in body]))
+        wb.close()
+    except Exception:
+        return []
+    most = max((x[2] for x in out), default=0)
+    return [(u, room, got, rows) for u, room, n, got, rows in out if n == most]
+
+
+def shown_against_layers(tables, entries, told, histories, unit, went_back):
+    """Where the tables of shown_harvest and the counted layers are not of one version: [(date, harvest of that period in the
+    workbook, by the layer)]. Both by the rule of the tables, 'harvested stays harvested' (so_far), row by row: a row with less
+    harvest than before shows 0. After a date that differs (or is in `told`) the rule starts from the rows of the workbook,
+    so the reports after it are not named for it. histories = [({row: {date: {code: area}}}, all rows, columns of a row name)]
+    of the tables of this run. A table with other rows keeps other harvest: by went_back(i) = the land harvested before
+    the report i and not in it, it can differ."""
+    outside = {*TEXTS["outside"], *TEXTS["outside_fields"]}
+    name = lambda cells: OUTSIDE_KEY if str(cells[0] or "").strip() in outside else key_form(cells)          # noqa: E731
+    sides, out, told = [], [], set(told)
+    for values, keys, n in histories:
+        t = Table3(values, [{"date": r["date"], "codes": []} for r in entries], [None] * n, {}, unit)
+        rows = {k: name(t.level_cells(k)) for k in {*values, *keys}}
+        sides.append((t, n, rows, {rows[k] for k in values if so_far(t, k)[-1] > 0}))
+    for i, r in enumerate(entries):
+        d, since, single = r["date"], entries[i - 1]["date"] if i else "", r["kind"] == "incremental"
+        own, far = by_class(own_areas(histories[0][0], entries, i)), None
+        plain, after = own.get(HARVEST, 0.0), any(x["date"] in told for x in entries[:i])
+        for key, room, got, rows in tables if d not in told else ():
+            # (a cumulative report holds all harvest up to its date, an incremental one that of its own period)
+            days = {d} if single else {x["date"] for x in entries[:i + 1]} | {x for x in got if x < d}
+            if not days <= set(got):
+                continue
+            f = pc.get_unit(key).m2 / unit.m2
+            old, whole = (sum(got[x] for x in days if x > a) * f for a in (since, ""))
+            tol = max(TOTAL_TOL_ABS, CHECK_TOL_REL * sum(own.values())) + room * f * len(days)
+            t, n, names, _ = next((s for s in sides if {name(h[:s[1]]) for h, v in rows if any(v.values())} <= set(s[2].values())
+                                   and s[3] <= {name(h[:s[1]]) for h, _ in rows}), (None, 0, {}, None))
+            if t is None:                                                    # (a table with other rows)
+                new, gap = plain - (whole - old), plain - whole if single else whole - plain
+                if gap > tol and (after and not single or gap <= tol + went_back(i)):
+                    continue
+            elif not after:                                                  # (what the table of this run shows)
+                new = sum(c[i] - (c[i - 1] if i else 0.0) for k in t.keys for c in [so_far(t, k)])
+            elif single:
+                new = plain
+            elif all(days - {d} <= set(v) for _, v in rows):
+                top = {}
+                for h, v in rows:
+                    top[name(h[:n])] = top.get(name(h[:n]), 0.0) + sum(v[x] for x in days if x <= since) * f
+                new = sum(max(0.0, t.at(k, d, HARVEST) - top.get(names[k], 0.0)) for k in t.keys)
+            else:
+                continue
+            if abs(old - new) > tol and (far is None or abs(old - new) > abs(far[1] - far[2])):
+                far = d, old, new
+        if far is not None:
+            out.append(far)
+            told.add(d)
+    return out
+
+
+def visible_facts(path):
+    """What the visible sheets of a workbook of this tool say, also when it was merged by hand and has lost its hidden
+    sheet: {'dates': all its report dates (column titles 'Crop Harvested on 10-01-2026'), 'unit', 'language',
+    'decimals', 'titles' of the levels, 'tables': the level titles of every sheet with such a table, 'fields': it has the sheet 'Field data', 'names': column titles of classes the
+    user named, 'checked': the other sheets (pivot, chart data, dashboard) name the same reports}. Empty when the titles are
+    missing or do not say one season (sheets of two seasons put together); 'shown' = every date that any title names. When the sheets do not name the same reports (a
+    column was deleted in one of them) there are no 'dates', but 'doubt' = every date that any of them names."""
+    date = r"(\d{2}-\d{2}-\d{4})"
+    rx = lambda key: [re.compile(re.escape(t.format(d="@")).replace("@", date)) for t in TEXTS[key]]      # noqa: E731
+    period, total, line = rx("h_period"), rx("h_harvested"), unit_lines()
+    out, seen = {"fields": False, "names": []}, []
+    iso = lambda t: dt.datetime.strptime(t, "%d-%m-%Y").date().isoformat()          # noqa: E731
+    sums = [re.compile(re.escape(a.format(h="#")).replace("\\#", "#").replace("#", p.pattern))
+            for a, p in zip(TEXTS["p_sum"], period)]
+    span = [re.compile(re.escape(t.format(n="@", d0="#", d1="#")).replace("\\#", "#").replace("@", r"(\d+)").replace("#", date))
+            for t in TEXTS["d_span_n"]]
+    stats, elsewhere, counted, shown = set(), set(), None, set()        # dates in the sheet Stats, in the other sheets, (reports, first, last)
+    try:
+        wb = openpyxl.load_workbook(str(path), read_only=True, data_only=True)
+        for ws in wb.worksheets:
+            header = None
+            for row in ws.iter_rows(max_row=12):
+                texts = [c.value.strip() if isinstance(c.value, str) else None for c in row]
+                for t in texts:
+                    if t is not None:
+                        out["unit"] = out.get("unit") or next((u for h, u in line.items() if t.startswith(h)), None)
+                        if header is None:
+                            elsewhere |= {iso(m.group(1)) for r in sums for m in [r.fullmatch(t)] if m}
+                            m = next((m for r in span for m in [r.search(t)] if m), None)
+                            counted = (int(m.group(1)), iso(m.group(2)), iso(m.group(3))) if m else counted
+                if header is None:
+                    days = [(i, r.fullmatch(t)) for t in texts if t for i, r in enumerate(period)]
+                    days = [(i, m.group(1)) for i, m in days if m]
+                    if not days:
+                        continue
+                    header, lang = texts, ("en", "th")[days[0][0]]
+                    days = {dt.datetime.strptime(d, "%d-%m-%Y").date().isoformat() for _, d in days}
+                    shown |= days
+                    ends = {dt.datetime.strptime(m.group(1), "%d-%m-%Y").date().isoformat()
+                            for t in texts if t for r in total for m in [r.fullmatch(t)] if m}
+                    shown |= ends
+                    if ends and ends != {max(days)}:                        # (a column was deleted)
+                        return {"shown": shown}
+                    seen.append(days)
+                    out.setdefault("language", lang)
+                    top = next((i for i, t in enumerate(texts) if t in TEXTS["h_total"]), None)
+                    if top is not None and not any(t in TEXTS["h_survey"] for t in texts):
+                        out.setdefault("tables", []).append(texts[:top])
+                    if any(t in TEXTS["h_survey"] for t in texts):
+                        out["fields"] = True
+                    elif "titles" not in out and any(t in TEXTS["h_total"] for t in texts):
+                        stats = days
+                        out["titles"] = texts[:next(i for i, t in enumerate(texts) if t in TEXTS["h_total"])]
+                        tail = [re.compile(r"(.+)" + re.escape(t.format(name="", d="@")).replace("@", date))
+                                for t in TEXTS["on_date"]]
+                        out["names"] = sorted({m.group(1) for t in texts if t and not any(r.fullmatch(t) for r in period)
+                                               for r in tail for m in [r.fullmatch(t)]
+                                               if m and not m.group(1).isdigit() and m.group(1) not in TEXTS["cls_cloud"]})
+                elif "decimals" not in out:
+                    i = next((i for i, t in enumerate(header) if t in TEXTS["h_total"] + TEXTS["h_crop_in_field"]), None)
+                    fmt = str(getattr(row[i], "number_format", "") or "") if i is not None and i < len(row) else ""
+                    if "0" in fmt:
+                        out["decimals"] = len((re.search(r"\.(0+)", fmt) or [0, ""])[1])
+            if header is None:                                              # the list of the report dates behind the charts
+                inside = False
+                for row in ws.iter_rows(max_col=1, values_only=True):
+                    t = str(row[0]).strip() if row and row[0] is not None else ""
+                    if inside and not re.fullmatch(date, t):
+                        break
+                    if inside:
+                        elsewhere.add(iso(t))
+                    inside = inside or t in TEXTS["c_report_date"]
+        wb.close()
+    except Exception:
+        return {}
+    shown |= elsewhere | (set(counted[1:]) if counted else set())
+    if not seen or not all(x <= max(seen, key=len) for x in seen):
+        return {"shown": shown} if shown else {}
+    out["shown"] = shown
+    days = max(seen, key=len)
+    every = days | elsewhere | (set(counted[1:]) if counted else set())
+    if every != days or (stats and stats != days) or (elsewhere and elsewhere != days) or (counted and counted[0] != len(days)):
+        return dict(out, doubt=every)
+    return dict(out, dates=days, checked=bool(elsewhere or counted))
+
+
+def name_skeleton(path):
+    """A file name without its digits and signs: 'Report HM4 2026-01-10' and 'report_hm5_20-01-2026' are alike."""
+    return re.sub(r"[\W\d_]+", "", Path(path).stem.casefold())
+
+
+def earlier_layers(report, class_field, date, folders, codes=()):
+    """The layers of the earlier reports that lie in some folders: the same kind of file name as the report, one earlier
+    date in the name, the same class field with class 81 or 82 (or one of codes). [] when two different ones have
+    the same date. They may be of another season too, and some may be missing: see recover_previous."""
+    out = {}
+    for d in folders:
+        for p in sorted(d.iterdir()):
+            if p.suffix.lower() not in pc.VECTOR_EXTS or p.resolve() == Path(report).resolve() or \
+                    name_skeleton(p) != name_skeleton(report):
+                continue
+            days = [x.isoformat() for x in dates_in_name(p, say=False)]
+            if len(days) != 1 or days[0] >= date:
+                continue
+            try:
+                field = next(n for n in pc.vector_info(p)["fields"] if str(n).casefold() == class_field.casefold())
+            except Exception:
+                continue
+            if not {REMAIN, HARVEST, *codes} & set(report_codes(p, str(field))):
+                continue
+            if days[0] in out:
+                if content_hash(p) == content_hash(out[days[0]]["file"]["path"]) is not None:       # (a copy of the same file)
+                    continue
+                return []
+            out[days[0]] = {"date": days[0], "file": dict(file_sig(p), path=str(p)), "class_field": str(field)}
+    return [out[d] for d in sorted(out)]
+
+
+def same_land(path, report):
+    """Does this layer cover the land of the report: the same total area (KIND_TOL), and its polygons lie in those of the report?
+    The shapes are read in slices, so little memory is needed."""
+    crs, to = layer_crs(path), layer_crs(report)
+    if not crs or not to:
+        return False
+
+    def each(q, work, step=10_000):
+        def one(k):
+            g = shapely.from_wkb(pyogrio.raw.read(str(q), columns=[], skip_features=k, max_features=step, **pc.layer_kw(q))[2])
+            return work(g[~shapely.is_missing(g)])
+        with ThreadPoolExecutor(min(4, pc.n_cpus())) as ex:
+            return list(ex.map(one, range(0, int(pc.vector_info(q).get("features") or 0), step)))
+
+    def first(g):
+        g = g if pyproj.CRS(crs) == pyproj.CRS(to) else pc.project_geoms(g, crs, to, 1)
+        return float(shapely.area(g).sum()), shapely.point_on_surface(g[::max(1, len(g) // 200)])
+    try:
+        got = each(path, first)
+        pts = np.concatenate([x[1] for x in got])
+        now = each(report, lambda g: (float(shapely.area(g).sum()), STRtree(g).query(pts, predicate="intersects")[0]))
+        a, b = sum(x[0] for x in got), sum(x[0] for x in now)
+        return 0 < a and abs(a - b) <= KIND_TOL * b and len(np.unique(np.concatenate([x[1] for x in now]))) >= 0.99 * len(pts)
+    except Exception:
+        return False
+
+
+def proven_layers(report, class_field, days, folders, codes=()):
+    """({date: layer}, texts about files that prove nothing) for reports that the previous workbook names and that have no layer with
+    the name of this report. A file of any name is that report for sure only when its one date is that of the report, it has the
+    class field with 81 / 82 (232) and nothing else, it covers the land of this report (same_land), and no other file does."""
+    found, told, known = {}, [], {REMAIN, HARVEST, CLOUD, "282", *codes}
+    for p in [p for d in folders for p in sorted(d.iterdir())] if days else ():
+        if p.suffix.lower() not in pc.VECTOR_EXTS or p.resolve() == Path(report).resolve() or name_skeleton(p) == name_skeleton(report):
+            continue
+        day = [x.isoformat() for x in dates_in_name(p, say=False)]
+        if len(day) != 1 or day[0] not in days:
+            continue
+        try:
+            field = next(str(n) for n in pc.vector_info(p)["fields"] if str(n).casefold() == class_field.casefold())
+        except Exception:
+            continue
+        has = set(report_codes(p, field))
+        if not has & {REMAIN, HARVEST, *codes}:
+            continue
+        if has - known or not same_land(p, report):
+            told.append(f"{p.name} has this date in its name, but it holds other classes or not the same land as this report")
+        else:
+            found.setdefault(day[0], []).append({"date": day[0], "file": dict(file_sig(p), path=str(p)), "class_field": field})
+    out = {}
+    for d, x in found.items():
+        if len({content_hash(e["file"]["path"]) for e in x}) == 1:
+            out[d] = x[0]
+        else:
+            told.append(f"{len(x)} different layers have the date {dmy(d)} in their name")
+    return out, told
+
+
+def layer_file_name(report, day):
+    """The file name under which earlier_layers finds the layer of an earlier report: that of this report with the other date."""
+    stem = Path(report).stem
+    for rx in (DATE_ISO, DATE_DMY, DATE_COMPACT):
+        stem = rx.sub("", stem)
+    stem = re.sub(r"[-_. ]+$", "", re.sub(r"([-_. ])[-_. ]+", r"\1", stem))
+    return f"{stem}{'_' if stem else ''}{day}{Path(report).suffix}"
+
+
+def recount_other_kind(previous, meta, fields, report, class_field, date, out):
+    """A previous workbook that holds the rows of the other kind (field rows for a boundary run, or the reverse) while the right
+    one is not there: what recover_previous gives, from the reports that its hidden sheet names; its NoHistory when a layer is
+    missing; None for any other workbook."""
+    if not swap_hint([x["field"] for x in meta["levels"]], fields) or last_report(meta)["date"] >= date:
+        return None
+    try:
+        return recover_previous(previous, "", fields, report, class_field, date, out, book=meta)
+    except NoHistory as e:
+        return e
+
+
+def merged_by_hand(previous, meta):
+    """Has this workbook a table of other levels than its hidden sheet: sheets of two workbooks put together?"""
+    own = {str(x.get("title") or x["field"]) for x in meta["levels"]}               # (some sheets show the first levels only)
+    return any(t and None not in t and not own & set(t) for t in visible_facts(previous).get("tables") or ())
+
+
+def one_season(days, date):
+    """The dates before `date` that hang together with it: the row ends at the first gap of more than SEASON_GAP_DAYS."""
+    out, after = [], date
+    for d in sorted((x for x in days if x < date), reverse=True):
+        if days_between(d, after) > SEASON_GAP_DAYS:
+            break
+        out, after = [d] + out, d
+    return out
+
+
+def recover_previous(previous, problem, fields, report, class_field, date, out, complete=False, book=None):
+    """The history when the given previous workbook has none that can be read (deleted, merged by hand, damaged): (the
+    layers of the earlier reports, to count them again, the settings of the season). Only when it is known which
+    reports the season has - from the column titles of that workbook, or from another workbook of the season that ends
+    on the same date - and exactly their layers are there. Layers found in a folder prove nothing: one may be missing,
+    or be of the last season. Then only the user can say it: complete = True (--earlier-reports-complete), the dates that
+    were confirmed in question mode, or a function that asks (dates -> bool); the settings then hold 'assumed' = the
+    dates. Sheets of that workbook that contradict each other (a deleted column), or another workbook of the season with one more
+    report, are no knowledge either. A date that a workbook or its name proves and that has no layer is still a reason to stop. Else NoHistory that says which workbook to give; its `other` = the workbook of this
+    season in the same folders that is probably meant, or None. It is only named, never used without the choice of
+    the user. book = the settings of `previous` when its hidden sheet is right but holds rows of the other kind
+    (recount_other_kind): that sheet names the reports."""
+    confirmed = isinstance(complete, (list, tuple))             # (the folders that were looked at when it was asked)
+    folders = unique_folders(previous, report, *([] if confirmed else [out]))
+    facts = visible_facts(previous) if previous.is_file() and not book else {}
+    if book:
+        facts = {"dates": {x["date"] for x in book["reports"]}, "checked": True}
+    sheets = {d for d in facts.get("dates") or () if d < date}
+    named = {d.isoformat() for d in dates_in_name(previous, say=False) if d.isoformat() < date}
+    seen = {d for d in facts.get("shown") or () if d < date} or named
+    if seen and season_break({"reports": [{"date": d} for d in seen]}, date) == "sure":
+        raise wrong_season(previous, max(seen), date, folders, fields)
+    found = [(p, m) for p, m in find_workbooks(folders, (previous,), fields) if last_report(m)["date"] < date]
+    doubt = {d for d in facts.get("doubt") or () if d < date}
+    last = max(sheets or doubt or named, default=None)
+    other = next((x for x in found if last_report(x[1])["date"] == last), found[0] if found else None)
+    twin = other[1] if other and last_report(other[1])["date"] == last else None          # it ends on the same report
+    known = sheets or ({r["date"] for r in twin["reports"]} if twin else set())
+    if twin and {r["date"] for r in twin["reports"]} != known:
+        twin = None
+    codes = (twin or book or {}).get("code_map") or ()
+    layers = {x["date"]: x for x in earlier_layers(report, class_field, date, folders, codes)}
+    for x in (book or {}).get("reports") or ():                         # (the very file that workbook was made from)
+        hit = find_layer(x, folders, report, book["reports"])
+        if hit and hit[1] == "same":
+            layers[x["date"]] = {"date": x["date"], "file": dict(file_sig(hit[0]), path=str(hit[0])), "layer": entry_layer(x),
+                                 "class_field": x.get("class_field") or class_field}
+    more, told = proven_layers(report, class_field, known - set(layers), folders, codes)
+    layers.update(more)
+
+    other_kind = book
+
+    def settings(book):
+        """What is known of the season: from the visible sheets, and from another workbook of it."""
+        kept = {k: v for k, v in facts.items() if v is not None and k not in ("dates", "doubt", "checked", "shown", "tables")}
+        if other_kind:                          # (its titles, empty units and field sheet are those of the other kind)
+            kept.update({k: other_kind[k] for k in ("unit", "crs", "decimals", "code_map", "labels") if other_kind.get(k) is not None},
+                        language=BOTH if other_kind.get("languages") else other_kind.get("language") or "en")
+        if book:
+            kept.update({k: book[k] for k in ("unit", "crs", "decimals", "empty_units", "code_map", "labels", "fields")
+                         if book.get(k) is not None})
+            kept["language"] = BOTH if book.get("languages") else book.get("language") or "en"
+            kept["titles"] = [x.get("title") for x in book["levels"]]
+        return kept
+    season = one_season(layers, date)
+    near = [m for _, m in found if days_between(last_report(m)["date"], date) <= SEASON_GAP_DAYS]
+    text = lambda days: ", ".join(dmy(d) for d in sorted(days))          # noqa: E731
+    extra = set(season) - known if known else set()
+    contra = [(p.name, {r["date"] for r in m["reports"]} - known) for p, m in found if known and m in near
+              and {r["date"] for r in m["reports"]} - known]
+    odd = ""                                                    # why the dates that are known may not be all
+    if doubt:
+        odd = (f"its sheets do not name the same reports (together: {text(doubt)}); a column or a sheet was changed or deleted "
+               f"by hand")
+    elif contra:
+        odd = f"it does not name the report of {text(contra[0][1])}, which {contra[0][0]} holds"
+    elif extra and sheets and not facts.get("checked"):
+        odd = (f"its column titles do not name the report of {text(extra)}, but a layer of that date lies beside it (if it is no "
+               f"report of the season, take it out of the folder)")
+    if known and known <= set(layers) and not odd:
+        return [layers[d] for d in sorted(known)], dict(settings(twin), extra=sorted(extra))
+    proved = known | doubt | {r["date"] for m in near for r in m["reports"]} | set(one_season(named, date))
+    lost = sorted(proved - set(season))
+    if complete and season and not lost and (complete is True or (
+            sorted(complete) == season if confirmed else complete(season))):
+        return [layers[d] for d in season], dict(settings(near[0] if near else None), assumed=season)
+    later = [d for d in season if other and d > last_report(other[1])["date"]]         # reports that workbook does not hold
+    what = str(problem).split(". Give the ")[0] if other else str(problem)
+    what += "" if what.endswith((".", ".)")) else "."
+    if odd and proved <= set(season):
+        why = odd + (f". The layers of {text(season)} were found; if these are all the reports of the season, run again with "
+                     f"--earlier-reports-complete" if not confirmed and not callable(complete) else "")
+    elif known or doubt:
+        known = known | doubt | (contra[0][1] if contra else set())
+        why = ("not every earlier report layer was found beside it (missing: "
+               + ", ".join(dmy(d) for d in sorted(known - set(layers))) + ")")
+        if known - set(layers):
+            day = min(known - set(layers))
+            why += (f". A layer counts as the report of {dmy(day)} when it is named like this report, with that date and the class field "
+                    f"'{class_field}': {layer_file_name(report, day)}. Looked for in: {', '.join(map(str, folders))}."
+                    + "".join(f" {t}." for t in told[:3])
+                    + f" If you have the layer of {dmy(day)}, put a copy with this name beside the report and run again")
+    elif complete and season and lost:
+        why = (f"found: {', '.join(dmy(d) for d in season)}, but there was also a report of "
+               f"{', '.join(dmy(d) for d in lost)} (a workbook or its name says so) and its layer was not found")
+    elif season:
+        why = (f"not every earlier report layer may be there. Found: {', '.join(dmy(d) for d in season)}; "
+               f"nothing says that these are all the reports of the season"
+               + ("" if complete or other and not later else ". If they are, run again with --earlier-reports-complete"))
+    elif layers:
+        why = (f"no layer of an earlier report of this season was found; {', '.join(dmy(d) for d in sorted(layers))} "
+               f"{'is' if len(layers) == 1 else 'are'} of another season")
+    else:
+        why = "not every earlier report layer was found beside it"
+    e = NoHistory(f"{what} The history cannot be made again: {why}. "
+                  + (f"The newest workbook found is {other[0].name} (last report {dmy(last_report(other[1])['date'])}), but it "
+                     f"does not hold the report of {', '.join(map(dmy, later))}: make that workbook first, or give the one that "
+                     f"holds it." if later else f"Probably the right one: {other[0].name} (last report "
+                     f"{dmy(last_report(other[1])['date'])}) in {other[0].parent}. Look at it and give it as "
+                     f"the previous workbook." if other else
+                     "Give the workbook that this tool wrote for the report before this one, or make the workbooks "
+                     "again from the first report of the season on."))
+    e.other = other[0] if other and not later else None
+    raise e
+
+
+def wrong_season(previous, end, date, folders, fields, more=""):
+    """The reason to stop for a previous workbook that is surely of another season (season_break); end = its last report."""
+    right = [(p, m) for p, m in find_workbooks(folders, (previous,), fields)
+             if last_report(m)["date"] < date and not season_break(m, date)]
+    return UserError(
+        f"the previous workbook {Path(previous).name} is of another season: its last report is of {dmy(end)}, {days_between(end, date)} "
+        f"days before this one ({dmy(date)}). Give the workbook of the report before this one"
+        + (f" (found: {right[0][0].name}, last report {dmy(last_report(right[0][1])['date'])})" if right else "")
+        + ", or no previous workbook when this is the first report of the season." + more)
+
+
+def season_break(meta, date):
+    """Is the last report of a workbook of another season than this date? 'sure', 'maybe' or ''. Only the dates tell (not
+    how much of the old harvest stands again: that depends on the reports). Reports of one season follow each other in
+    days or weeks, and a harvest season is over within a year. sure = no report for more than SEASON_OFF_DAYS, or a pause of
+    more than SEASON_GAP_DAYS and more than SEASON_YEAR_DAYS since the first report of that season: the same weeks of the next
+    year. maybe = a pause of more than SEASON_GAP_DAYS only."""
+    days = sorted(r["date"] for r in meta["reports"])
+    gap = days_between(days[-1], date)
+    if gap <= SEASON_GAP_DAYS:
+        return ""
+    first = (one_season(days, days[-1]) or days[-1:])[0]
+    return "sure" if gap > SEASON_OFF_DAYS or days_between(first, date) > SEASON_YEAR_DAYS else "maybe"
+
+
+def convert_history(meta, values, fvalues, unit):
+    """The stored areas in another unit, in place."""
+    old = pc.get_unit(meta["unit"])
+    f = old.m2 / unit.m2
+    for table in (values, fvalues or {}):
+        for by_date in table.values():
+            for by_code in by_date.values():
+                for c in by_code:
+                    by_code[c] *= f
+    for r in meta["reports"]:
+        if r.get("total") is not None:
+            r["total"] *= f
+    total = sum(sum(v.get(last_report(meta)["date"], {}).values()) for v in values.values())
+    pc.fixed(f"the previous workbook is in {old.text}, this run in {unit.text}",
+             f"its areas were converted (crop {pc.area_text(total / f, old)} {old.text} = "
+             f"{pc.area_text(total, unit)} {unit.text})")
+    meta["unit"] = unit.key
+
+
+def swap_hint(pf, nf):
+    """A sentence for a previous workbook of the other kind (field rows against boundary rows), else ''. Such a
+    workbook has no level in common with this run, and one of the two holds a field id, not a unit name."""
+    if {x.casefold() for x in pf} & {x.casefold() for x in nf}:
+        return ""
+    id_like = lambda names: any(re.search(r"(^|[^a-z])(id|fid|quota|plot|field)s?([^a-z]|$)", x.casefold())  # noqa: E731
+                                for x in names)
+    if id_like(pf) == id_like(nf):
+        return ""
+    kinds = ("field-level", "boundary") if id_like(pf) else ("boundary-level", "field")
+    return (f"This workbook holds {kinds[0]} data ({', '.join(pf)}); you gave {kinds[1]} levels ({', '.join(nf)}): "
+            f"the previous workbooks may be swapped. ")
+
+
+def check_previous(meta, levels, date, boundary):
+    """The previous workbook must match: the same level fields; a new, later date."""
     notes = []
     pf = [x["field"] for x in meta["levels"]]
     nf = [x["field"] for x in levels]
-    if pf != nf:
+    if not same_levels(pf, nf):
         raise UserError(f"the previous workbook has the level fields {', '.join(pf)} but this run uses "
-                        f"{', '.join(nf)}. The levels must stay the same for the whole season (same fields, same "
+                        f"{', '.join(nf)}. {swap_hint(pf, nf)}The levels must stay the same for the whole season (same fields, same "
                         f"order); choose those fields or start a new season without a previous workbook.")
-    pu = pc.get_unit(meta["unit"])
-    if pu.key != unit.key:
-        raise UserError(f"the previous workbook is in {pu.text}, this run in {unit.text}. The unit must stay the "
-                        f"same for the whole season, because the history is not recomputed; use {pu.text}.")
-    pcrs = pyproj.CRS(meta["crs"])
-    if pcrs != area_crs:
-        raise UserError(f"the previous workbook used {pc.crs_label(pcrs)} for areas, this run {pc.crs_label(area_crs)}. "
-                        f"The projection must stay the same for the whole season, because the history is not "
-                        f"recomputed; use {pc.crs_label(pcrs)}.")
+    for a, b in zip(pf, nf):
+        if a != b:
+            pc.fixed(f"the level field '{b}' is written '{a}' in the previous workbook", "they are the same field")
     dates = [r["date"] for r in meta["reports"]]
     if date in dates:
         k = dates.index(date)
@@ -4573,14 +6055,636 @@ def check_previous(meta, levels, unit, area_crs, date, boundary):
                   else "no previous workbook (this date was the first report)")
         raise UserError(f"the previous workbook already contains the report of {dmy(date)}. To make this report's "
                         f"workbook again, give {before}.")
+    other = swapped_day_month(date, dates)
     if date < max(dates):
         raise UserError(f"the report date {dmy(date)} is earlier than the last report in the previous workbook "
-                        f"({dmy(max(dates))}). Reports must be added in date order.")
+                        f"({dmy(max(dates))}). Reports must be added in date order."
+                        + (f" The date was read as {month_text(date)}; if you mean {month_text(other)}, type "
+                           f"{other.isoformat()}." if other else ""))
     pb = (meta.get("boundary") or {}).get("name")
     if pb and pb != Path(boundary).name:
         notes.append(f"the previous workbook was made with the boundary file {pb}; this run uses "
                      f"{Path(boundary).name} (the level fields are the same).")
     return notes
+
+
+# ---------------------------------------------------------------- the history made again from the report layers
+def find_layer(entry, folders, report, entries=(), now=None):
+    """The layer of an earlier report: (path, state) or None. Looked for where it was, then by its name in `folders`.
+    state: 'same' (the content the workbook was made from), 'changed' (it was edited since) or 'maybe' (an older
+    workbook without a fingerprint, and the file has another time). The fingerprint decides, not size and time: a
+    table editor writes only the .dbf. A report is a file and its layer. A file that is another report by now is not
+    taken: the one of this run (`report`, now = report_file of it), or a later one of `entries` that was saved under the
+    same name."""
+    old = entry.get("file") or {}
+    if not old.get("name"):
+        return None
+    want = entry_layer(entry)
+    others = [e for e in entries if e is not entry]
+    at_now = Path(pc.original(report)).resolve()
+    mine = layer_name(report)
+
+    def layer_in(p):
+        """(can this file hold the layer, its name)"""
+        if p.suffix.lower() != ".gpkg":
+            return True, None
+        try:
+            names = [x[0] for x in pc.polygon_layers(pc.list_layers(p))]
+        except UserError:
+            return False, None
+        if want in names:
+            return True, want
+        return len(names) == 1 and not (want and entry["file"].get("layer")), names[0] if len(names) == 1 else None
+
+    def usable(p):
+        """The state of a file, or None when it is not the layer of this report."""
+        ok, layer = layer_in(p)
+        if not ok or (p.resolve() == Path(report).resolve() or Path(pc.original(p)).resolve() == at_now) and layer == mine:
+            return None
+        sig, h = file_sig(p), content_hash(p)
+        if old.get("hash") and h == old["hash"]:
+            return "same"
+        place = str(pc.original(p))
+        for e in others:                                      # saved over by a later report
+            f = e.get("file") or {}
+            if e["date"] > entry["date"] and f.get("path") and f["path"] == old.get("path") == place and \
+                    entry_layer(e) in (None, layer):
+                return None
+        same_time = sig.get("size") == old.get("size") and sig.get("mtime") == old.get("mtime")
+        for e, f in [(e, e.get("file") or {}) for e in others] + [(None, now or {})]:             # a copy of another report
+            its = f.get("layer") if e is None else entry_layer(e)
+            if (h and h == f.get("hash") and (layer is None or its in (None, layer))) or (not f.get("hash") and not same_time
+                    and f and all(f.get(k) == sig.get(k) for k in ("name", "size", "mtime"))):
+                return None
+        if old.get("hash"):
+            return "changed"
+        return "same" if same_time else "maybe" if sig.get("size") == old.get("size") else "changed"
+    p = Path(old["path"]) if old.get("path") else None
+    if p is not None and p.is_file():
+        try:
+            p = pc.open_input(p, "earlier report")               # (it may have been given as a zip)
+        except UserError:
+            p = None
+    if p is not None and p.is_file():
+        st = usable(p)
+        if st:
+            return p, st
+    named = entry["date"] in [d.isoformat() for d in dates_in_name(old["name"], say=False)]
+    changed = None
+    for d in folders:
+        p = d / old["name"]
+        if p.is_file():
+            st = usable(p)
+            if st and st != "changed":
+                return p, st
+            if st and named:                          # (the date in its name says that it is that report)
+                changed = changed or (p, st)
+    return changed
+
+
+def add_before(own, values, before):
+    """Add to the areas of an incremental report what was harvested before it (class 82 on the date `before`), so that
+    it is stored like a cumulative one. Returns the area added."""
+    carried = 0.0
+    for k, v in values.items():
+        h = v.get(before, {}).get(HARVEST, 0.0)
+        if h:
+            row = own.setdefault(k, {})
+            row[HARVEST] = row.get(HARVEST, 0.0) + h
+            carried += h
+    return carried
+
+
+def own_areas(values, reports, i):
+    """What the report number i itself holds, from the stored history (without what add_before added)."""
+    d = reports[i]["date"]
+    own = {k: dict(v[d]) for k, v in values.items() if d in v}
+    if i and reports[i].get("kind") == "incremental":
+        for k, v in values.items():
+            h = v.get(reports[i - 1]["date"], {}).get(HARVEST, 0.0)
+            if h:
+                row = own.setdefault(k, {})
+                row[HARVEST] = row.get(HARVEST, 0.0) - h
+    return own
+
+
+def replay(values, reports, fresh):
+    """The history again with new areas for the reports in fresh {date: {row: {code: area}}}; the other reports keep
+    their stored areas."""
+    out = {}
+    for i, r in enumerate(reports):
+        d = r["date"]
+        own = {k: dict(v) for k, v in fresh[d].items()} if d in fresh else own_areas(values, reports, i)
+        if i and r.get("kind") == "incremental":
+            add_before(own, out, reports[i - 1]["date"])
+        for k, v in own.items():
+            out.setdefault(k, {})[d] = v
+    return out
+
+
+def key_form(k):
+    """A unit key without case, extra spaces and number formats."""
+    return tuple(None if v is None else " ".join(code_text(v).split()).casefold() for v in k)
+
+
+def unit_renames(new_keys, old_keys):
+    """{key of this run: key of the previous workbook} for units whose names are written another way there (case,
+    spaces, 101 / '101'), each with exactly one match."""
+    new = [k for k in dict.fromkeys(new_keys) if k != OUTSIDE_KEY]
+    old = [k for k in dict.fromkeys(old_keys) if k != OUTSIDE_KEY]
+    form = key_form
+    a, b = {}, {}
+    for keys, other, by in ((new, set(old), a), (old, set(new), b)):
+        for k in keys:
+            if k not in other:
+                by.setdefault(form(k), []).append(k)
+    return {v[0]: b[f][0] for f, v in a.items() if len(v) == 1 and len(b.get(f, ())) == 1}
+
+
+def rename_units(rep, names, fl=None):
+    """Use the names of the previous workbook in the areas of a report, in place."""
+    if names:
+        for part in ("values", "land", "back", "back_sure", "centres"):
+            rep[part] = {names.get(k, k): v for k, v in rep[part].items()}
+        rep["all_keys"] = [names.get(k, k) for k in rep["all_keys"]]
+        rep["unit_overlaps"] = [(names.get(a, a), names.get(b, b), v) for a, b, v in rep["unit_overlaps"]]
+        if fl is not None and fl.get("units"):
+            fl["units"] = [names.get(u, u) for u in fl["units"]]
+
+
+def one_rename(gone, new, old_keys, now_keys):
+    """({old key: new key}, number of the level) when the lists differ by ONE name: one unit gone and one new, or one
+    bigger unit with another name and all its smaller units under it the same; else ({}, None)."""
+    if len(gone) == len(new) == 1:
+        a, b = gone[0], new[0]
+        other = [j for j in range(len(a)) if a[j] != b[j]]
+        return {a: b}, other[0] if len(other) == 1 else None
+    if len(gone) != len(new) or not gone:
+        return {}, None
+    for j in range(len(gone[0]) - 1):
+        a, b = {k[:j + 1] for k in gone}, {k[:j + 1] for k in new}
+        if len(a) == len(b) == 1:
+            a, b = a.pop(), b.pop()
+            pairs = {k: b + k[j + 1:] for k in gone}
+            if a[:j] == b[:j] and set(pairs.values()) == set(new) and not any(k[:j + 1] == a for k in now_keys) \
+                    and not any(k[:j + 1] == b for k in old_keys):
+                return pairs, j
+    return {}, None
+
+
+def earlier_boundary(stored, folders):
+    """The boundary file of the last run when it is still there and was not changed since, or None."""
+    if not stored.get("name"):
+        return None
+    for p in ([Path(stored["path"])] if stored.get("path") else []) + [d / stored["name"] for d in folders]:
+        if p.suffix.lower() in pc.VECTOR_EXTS and p.is_file():
+            sig = file_sig(p)
+            if all(sig.get(k) == stored.get(k) for k in ("name", "size", "mtime")):
+                return p
+    return None
+
+
+def unit_shapes(path, fields, area_crs, workers, assume, keys):
+    """{key: its land as one shape} of some units of a boundary layer; the keys are found without case and spaces."""
+    names = [str(n) for n in pc.vector_info(path).get("fields", [])]
+    parts, unit_of, found, _, _ = boundary_units(path, [match_field(f, names) or f for f in fields], area_crs, workers, None,
+                                                 assume)
+    at, order = {key_form(k): i for i, k in enumerate(found)}, np.argsort(unit_of, kind="stable")
+    ends = np.searchsorted(unit_of[order], np.arange(len(found) + 1))
+    return {k: shapely.union_all(parts[order[ends[i]:ends[i + 1]]]) for k in keys if key_form(k) in at for i in [at[key_form(k)]]}
+
+
+def land_test(gone, new, rep, prev_meta, prev_values, old_file, boundary, fields, area_crs, workers, assume, unit):
+    """How units that are gone and new ones are compared: ('shape' or 'area', same, near). same({a: b, ...}) = True when every old unit a
+    and its new unit b are the same land: the same boundary shape when the boundary of the last run can still be read, else the same
+    unit area, the same crop area (all of it, or in all units what was remaining) and, when the workbook knows it, the same centre.
+    near(a) = the few new units that can be the old unit a at all, so that not every one is compared with every other one."""
+    small = 10 ** -3 + 1e-9                                             # of the unit
+    if old_file is not None:
+        shapes = None
+        try:
+            layer = (prev_meta.get("boundary") or {}).get("layer")
+            if layer or len(pc.list_layers(old_file)) == 1:
+                with only_important():
+                    with reading_layer(old_file, layer):
+                        shapes = unit_shapes(old_file, [x["field"] for x in prev_meta["levels"]], area_crs, workers,
+                                             layer_crs(boundary) or assume, gone)
+        except Exception:
+            shapes = None
+        if shapes is not None and len(shapes) == len(gone):
+            now = unit_shapes(boundary, fields, area_crs, workers, assume, new)
+            size = {k: x.area for k, x in now.items()}
+
+            def one_shape(a, b):
+                room = small * unit.m2 + 0.001 * shapes[a].length                     # (1 mm along the edge)
+                return abs(shapes[a].area - size[b]) <= room and shapely.symmetric_difference(shapes[a], now[b]).area <= room
+            at, tree = list(now), STRtree(list(now.values()))
+            return "shape", lambda pairs: all(one_shape(a, b) for a, b in pairs.items()), lambda a: [at[i] for i in tree.query(shapes[a])]
+    land = {tuple(k): float(v) for k, v in prev_meta.get("unit_areas") or []}
+    centres = old_centres(prev_meta)
+    last = max(r["date"] for r in prev_meta["reports"])
+    crop = {a: (sum(v.values()), v.get(HARVEST, 0.0)) for a in gone for v in [prev_values.get(a, {}).get(last, {})]}
+    held = {b: sum(rep["values"].get(b, {}).values()) for b in new}
+
+    def same_area(pairs):
+        return all(a in land and abs(land[a] - rep["land"][b]) <= small * unit.m2 and (
+            a not in centres or near_point(centres[a], rep["centres"][b])) for a, b in pairs.items()) and any(
+            all(abs(held[b] - (crop[a][0] - (crop[a][1] if less else 0.0))) <= small for a, b in pairs.items()) for less in (0, 1))
+    lists = [(sorted((v[b], i) for i, b in enumerate(new))) for v in (rep["land"], held)]
+
+    def between(j, v, room):
+        room += 1e-6 * abs(v) + 1e-9                             # (only a first choice: same_area decides)
+        return [i for _, i in lists[j][bisect.bisect_left(lists[j], (v - room, -1)):bisect.bisect_right(lists[j], (v + room, len(new)))]]
+
+    def near(a):
+        if a not in land:
+            return []
+        whole, cut = crop[a]
+        by_land, by_crop = between(0, land[a], small * unit.m2), set(between(1, whole, small)) | set(between(1, whole - cut, small))
+        return [new[i] for i in min(by_land, sorted(by_crop), key=len)]
+    return "area", same_area, near
+
+
+def old_centres(meta):
+    """{unit: its centre point} of a workbook; empty for one that was made before they were kept."""
+    return {tuple(k): xy for (k, _), xy in zip(meta.get("unit_areas") or [], meta.get("unit_centres") or [])}
+
+
+def near_point(a, b):
+    return math.hypot(a[0] - b[0], a[1] - b[1]) <= CENTRE_M
+
+
+def match_units(gone, new, same, near):
+    """{old key: new key} when every unit that is gone is the same land as exactly one new unit and the other way round, else {}.
+    near(a) = the new units that are looked at for the old unit a (land_test)."""
+    if not gone or len(gone) != len(new):
+        return {}
+    pairs = {}
+    for a in gone:
+        hits = list(itertools.islice((b for b in near(a) if same({a: b})), 2))
+        if len(hits) != 1:
+            return {}
+        pairs[a] = hits[0]
+    return pairs if len(set(pairs.values())) == len(gone) and same(pairs) else {}
+
+
+def settle_rename(rep, prev_meta, prev_values, fl, boundary, fields, area_crs, folders, workers, assume, unit):
+    """Units that only have another name since the last report keep their history, under the new name (FIXED). Returns
+    prev_values, with the new names; the other parts are changed in place. Nothing is done when it is not sure for every
+    unit that is gone (land_test, match_units)."""
+    land = [tuple(k) for k, _ in prev_meta.get("unit_areas") or []]
+    known = set(land) | {k for k in prev_values if k != OUTSIDE_KEY}
+    gone = [k for k in land or sorted(known, key=row_sort_key) if k not in rep["land"]]
+    new = [k for k in rep["land"] if k not in known]
+    if not gone or len(gone) != len(new):
+        return prev_values
+    pairs, level = one_rename(gone, new, known, rep["land"])
+    how, same, near = land_test(gone, new, rep, prev_meta, prev_values, earlier_boundary(prev_meta.get("boundary") or {}, folders), boundary,
+                          fields, area_crs, workers, assume, unit)
+    if not pairs or not same(pairs):
+        pairs, level = match_units(gone, new, same, near), None
+    if not pairs:
+        return prev_values
+    crop = sum(sum(rep["values"].get(k, {}).values()) for k in pairs.values())
+    proof = ("the same boundary shape" if how == "shape" else "the same unit area and the same crop area") \
+        + f", {pc.area_text(crop, unit)} {unit.text} of crop in this report"
+    if len(pairs) == 1 or level is not None:
+        a, b = next(iter(pairs.items()))
+        if len(pairs) > 1:
+            a, b = a[:level + 1], b[:level + 1]
+        pc.fixed(f"the unit '{key_name(a, None)}' of the previous workbook is called '{key_name(b, None)}' in the boundary now ("
+                 + proof + (f", {len(pairs)} rows" if len(pairs) > 1 else "") + ")",
+                 "taken as a new name of the same unit: its history goes on under the new name")
+    else:
+        some = [f"'{key_name(a, None)}' is '{key_name(b, None)}'" for a, b in list(pairs.items())[:5]]
+        pc.fixed(f"{len(pairs)} units of the previous workbook have another name in the boundary now ({', '.join(some)}"
+                 + (f" and {len(pairs) - 5} more" if len(pairs) > 5 else "") + f"; each has {proof.replace(', ', '; together ', 1)})",
+                 "taken as new names of the same units: their history goes on under the new names")
+    prev_meta["unit_areas"] = [[list(pairs.get(tuple(k), tuple(k))), v] for k, v in prev_meta.get("unit_areas") or []]
+    if fl is not None and fl.get("prev") and [f.casefold() for f in fields] == [c.casefold() for c in fl["id_cols"]]:
+        ids = {id_match_key(a): b for a, b in pairs.items()}          # (the units are the fields of the survey)
+        fl["prev"] = {ids.get(id_match_key(k), k): v for k, v in fl["prev"].items()}
+    return {pairs.get(k, k): v for k, v in prev_values.items()}
+
+
+def exchanged_names(rep, prev_meta):
+    """[(a, b)]: the unit a lies now where the unit b lay in the previous workbook, with its area, so their names were probably
+    exchanged in the boundary (two units, or several in a ring). [] for a workbook that does not know the centre points."""
+    old, now = old_centres(prev_meta), rep["centres"]
+    size = {tuple(k): float(v) for k, v in prev_meta.get("unit_areas") or []}
+    moved = [k for k in old if k in now and not near_point(old[k], now[k])]
+    if not moved:
+        return []
+    names, out = list(old), []
+    tree = STRtree(shapely.points([old[k] for k in names]))
+    for k in moved:
+        hits = [names[i] for i in tree.query(shapely.Point(now[k]), predicate="dwithin", distance=CENTRE_M)]
+        if len(hits) == 1 and hits[0] != k and abs(size[hits[0]] - rep["land"][k]) <= area_room(size[hits[0]]):
+            out.append((k, hits[0]))
+    return out
+
+
+def say_exchanged(moves, levels, warns):
+    """The WARNING about units whose names were exchanged (exchanged_names)."""
+    name, both = lambda k: key_name(k, levels), set(moves)          # noqa: E731
+    if all((b, a) in both for a, b in moves):
+        first = {k: i for i, (k, _) in enumerate(moves)}
+        pairs = [(a, b) for a, b in moves if first[a] < first[b]]
+        text = (f"{'two units lie' if len(pairs) == 1 else f'{len(pairs)} pairs of units lie'} each where the other one lay in the "
+                f"previous workbook ({'; '.join(f'{name(a)} and {name(b)}' for a, b in pairs[:5])}"
+                + (f" and {len(pairs) - 5} more" if len(pairs) > 5 else "") + ")")
+    else:
+        text = (f"{pc.plural(len(moves), 'unit')} {'lies' if len(moves) == 1 else 'lie'} where {'another one' if len(moves) == 1 else 'other ones'} "
+                f"lay in the previous workbook ({'; '.join(f'{name(a)} where {name(b)} lay' for a, b in moves[:10])}"
+                + (f" and {len(moves) - 10} more" if len(moves) > 10 else "") + ")")
+    warn(warns, f"{text}: their names may have been exchanged in the boundary. The earlier harvest stays with the names, so the periods "
+                f"of these rows are wrong if they were. Check the names in the boundary.")
+
+
+def with_outside(rep, fields=False):
+    """{row: {code: area}} of a report, with the row of the crop outside every unit (or field)."""
+    inside, outside = (rep.get("fvalues") or {}, rep.get("foutside")) if fields else (rep["values"], rep["outside"])
+    out = {k: dict(v) for k, v in inside.items()}
+    if outside:
+        out[OUTSIDE_KEY] = dict(outside)
+    return out
+
+
+def differs(a, b, unit):
+    """Rows whose area of a class is not the same in two tables {row: {code: area}}: [(row, largest difference)]."""
+    out = []
+    for k in set(a) | set(b):
+        x, y = a.get(k, {}), b.get(k, {})
+        gap = max((abs(x.get(c, 0.0) - y.get(c, 0.0)) for c in set(x) | set(y)), default=0.0)
+        if gap > max(TOTAL_TOL_ABS * pc.ACRE_M2 / unit.m2, TOTAL_TOL_REL * max(sum(x.values()), sum(y.values()))):
+            out.append((k, gap))
+    return sorted(out, key=lambda x: -x[1])
+
+
+def area_room(m2):
+    """So much (m2) can the area of a unit differ from the stored one before it counts as changed."""
+    return max(1e-4 * m2, TOTAL_TOL_ABS * pc.ACRE_M2)
+
+
+def boundary_changes(old, land, unit):
+    """What is different in the boundary since the last report, or '' : old = [[unit, m2], ...] of the workbook."""
+    old = {tuple(k): float(v) for k, v in old}
+    moved = [k for k in old if k in land and abs(old[k] - land[k]) > area_room(old[k])]
+    parts = []
+    for keys, text in ((moved, "with another area"), ([k for k in land if k not in old], "new"),
+                       ([k for k in old if k not in land], "gone")):
+        if keys:
+            parts.append(f"{pc.plural(len(keys), 'unit')} {text} ({names_text(keys, None, 5)})")
+    return "; ".join(parts)
+
+
+@contextlib.contextmanager
+def only_important():
+    """Print only the FIXED and WARNING lines of what runs inside (the history is counted again quietly)."""
+    buf, screen = io.StringIO(), sys.stdout
+    try:
+        with contextlib.redirect_stdout(buf):
+            yield
+    finally:
+        for line in buf.getvalue().splitlines():
+            if line.startswith(("FIXED: ", "WARNING: ")):
+                print(line, file=screen)
+
+
+def by_class(table):
+    """{code: area} over all rows of {row: {code: area}}."""
+    out = {}
+    for v in table.values():
+        for c, a in v.items():
+            out[c] = out.get(c, 0.0) + a
+    return out
+
+
+def own_date(entry, path, others):
+    """True when a file says itself that it is the report of this entry: one date in the name of its layer, in its own name
+    or in the name of its folder, which is the date of the report (or at least of no other one: others = their dates). A name
+    like final.gpkg says nothing: the next report, or a draft of it, may have been saved over it."""
+    p, layer = Path(pc.original(path)), entry_layer(entry)
+    for name in ([layer + ".x"] if layer else []) + [p.name, p.parent.name + ".x"]:
+        days = [d.isoformat() for d in dates_in_name(name, say=False)]
+        if days:
+            return days == [entry["date"]] or len(days) == 1 and days[0] not in others
+    return False
+
+
+def near_other(new, own, theirs):
+    """True when a layer (new) is much nearer to another report than to the stored numbers of its own (own)."""
+    gap = lambda a, b: sum(abs(a.get(k, {}).get(c, 0.0) - b.get(k, {}).get(c, 0.0)) for k in set(a) | set(b)          # noqa: E731
+                           for c in set(a.get(k, {})) | set(b.get(k, {})))
+    return NEAR_OTHER * gap(new, theirs) < gap(new, own)
+
+
+def own_numbers(new, values, reports, i, rep):
+    """'' when a changed layer whose name has no date is still the report number i, by its area per class (new): nearer to
+    its own stored numbers than to those of any other report, by a factor NEAR_OTHER or within NEAR_OWN of its own. Else the reason."""
+    gap = lambda a, b: sum(abs(a.get(c, 0.0) - b.get(c, 0.0)) for c in set(a) | set(b))          # noqa: E731
+    own = by_class(own_areas(values, reports, i))
+    mine = gap(new, own)
+    near, j = min((gap(new, by_class(own_areas(values, reports, j)) if j < len(reports) else rep["totals"]), j)
+                  for j in range(len(reports) + 1) if j != i)
+    if near < mine:
+        return "Its areas are nearer to " + (f"the report of {dmy(reports[j]['date'])}" if j < len(reports) else "this report")
+    if NEAR_OTHER * mine <= near or all(abs(new.get(c, 0.0) - own.get(c, 0.0)) <= NEAR_OWN * own.get(c, 0.0) for c in set(new) | set(own)):
+        return ""
+    return "Its name does not say of which date it is, and its areas lie between those of two reports"
+
+
+def not_an_edit(values, reports, i, now, rep, unit, dated=True):
+    """Why a layer that differs from the stored numbers of report i is probably another report saved under its name, not
+    an edited one, or ''. dated = its name says that it is this report (own_date): then only when it holds the areas of another
+    report, or when most of its new harvest is not in the report after it; else its areas decide (own_numbers). Second
+    value: a remark when new harvest is not in the report after it."""
+    area = lambda v: f"{pc.area_text(v, unit)} {unit.text}"          # noqa: E731
+    new, own = with_outside(now), own_areas(values, reports, i)
+    if not dated:
+        why = own_numbers(now["totals"], values, reports, i, rep)
+        if why:
+            return why, ""
+    for j in range(len(reports)) if dated else ():
+        theirs = own_areas(values, reports, j) if j != i else with_outside(rep)
+        if not differs(new, theirs, unit) and differs(own, theirs, unit):
+            return ("It holds exactly the areas of " + (f"the report of {dmy(reports[j]['date'])}" if j != i else "this report")), ""
+    for j in range(len(reports)) if dated else ():
+        theirs = own_areas(values, reports, j) if j != i else with_outside(rep)
+        if near_other(new, own, theirs):
+            return ("It holds nearly the areas of " + (f"the report of {dmy(reports[j]['date'])}" if j != i else "this report")), ""
+    d, tol = reports[i]["date"], max(TOTAL_TOL_ABS, eps_of(unit))
+    before = {k: v.get(d, {}).get(HARVEST, 0.0) for k, v in values.items()}
+    harvest = {k: v.get(HARVEST, 0.0) for k, v in new.items()}
+    if i and reports[i].get("kind") == "incremental":
+        for k, v in values.items():
+            harvest[k] = harvest.get(k, 0.0) + v.get(reports[i - 1]["date"], {}).get(HARVEST, 0.0)
+    if i + 1 < len(reports):
+        after = {} if reports[i + 1].get("kind") == "incremental" else \
+            {k: v.get(reports[i + 1]["date"], {}).get(HARVEST, 0.0) for k, v in values.items()}
+    else:                                            # the report of this run, when it covers the whole crop again
+        whole = sum(sum(v.get(d, {}).values()) for v in values.values())
+        after = {k: v.get(HARVEST, 0.0) for k, v in with_outside(rep).items()} \
+            if sum(rep["totals"].values()) >= (1 - OTHER_REPORT) * whole else {}
+    if not after:
+        return "", ""
+    more = sum(max(0.0, h - before.get(k, 0.0)) for k, h in harvest.items())
+    above = lambda t: sum(max(0.0, h - after.get(k, 0.0)) for k, h in t.items())          # noqa: E731
+    over = above(harvest) - above(before)
+    text = f"It holds {area(over)} more harvest than the report after it" if over > tol else ""
+    return (text, "") if dated and over > 0.5 * more else ("", text)
+
+
+def crop_gaps(values, reports, by_row=True):
+    """{(date, next date): {row or None: change of the crop total}} of the stored history (which holds the harvest of
+    the earlier reports also for an incremental one, so the total stays the same from report to report)."""
+    out = {}
+    for a, b in zip(reports, reports[1:]):
+        gap = {}
+        for k, v in values.items():
+            key = k if by_row else None
+            gap[key] = gap.get(key, 0.0) + sum(v.get(b["date"], {}).values()) - sum(v.get(a["date"], {}).values())
+        out[(a["date"], b["date"])] = gap
+    return out
+
+
+def say_new_gaps(old, new, reports, unit, warns, by_row=True):
+    """A WARNING when counting again made two neighbouring reports differ in their crop: the land that one of them now
+    calls remaining is in no later report, or a later report holds land that is harvested already."""
+    was, now, parts = crop_gaps(old, reports, by_row), crop_gaps(new, reports, by_row), []
+    area = lambda v: f"{pc.area_text(v, unit)} {unit.text}"          # noqa: E731
+    for (a, b), gap in now.items():
+        base = was.get((a, b), {})
+        change = [gap.get(k, 0.0) - base.get(k, 0.0) for k in set(gap) | set(base)]
+        lost, extra = -sum(x for x in change if x < 0), sum(x for x in change if x > 0)
+        whole = sum(sum(v.get(a, {}).values()) for v in new.values())
+        if max(lost, extra) > max(KIND_TOL * whole, eps_of(unit)):
+            some = ([f"{area(lost)} of the crop of {dmy(a)} are not in the report of {dmy(b)}"] if lost > eps_of(unit) else []) \
+                + ([f"{area(extra)} of the crop of {dmy(b)} were not in the report of {dmy(a)}"] if extra > eps_of(unit) else [])
+            parts.append(" and ".join(some))
+    if parts:
+        last = reports[-1]["date"]
+        end = lambda t: area(sum(sum(v.get(last, {}).values()) for v in t.values()))          # noqa: E731
+        warn(warns, "the earlier reports do not fit each other any more after counting again: " + "; ".join(parts)
+             + (f". The whole crop on {dmy(last)} was {end(old)} and is now {end(new)}" if old else "")
+             + ". Make the later report again with Tool 2 from the corrected one, then its workbook.")
+        pc.area_gap()
+
+
+def mend_history(prev_meta, prev_values, rep, calc, layers, unit, warns, date=None, refused=None):
+    """The stored history against what is known now. An earlier report layer that was edited after its workbook was
+    made, or a boundary that was changed, makes the old numbers wrong: they are counted again from the layers when
+    these are found (FIXED), else a WARNING says what does not fit. calc(entry, path) = the areas of an earlier report
+    now. layers = {date: (path, state)}. Only a file that is still that report counts (not_an_edit); the
+    dates of the others go into the set refused. date = the date of this run. Returns (values, {date: rep counted again})."""
+    reports = sorted(prev_meta["reports"], key=lambda r: r["date"])
+    n = len(reports)
+    old_land = prev_meta.get("unit_areas")
+    if old_land is not None:
+        old_land = [[tuple(k), v] for k, v in old_land]
+        moved = boundary_changes(old_land, rep["land"], unit)
+    else:                       # an older workbook: only the names of its units are known
+        gone = [k for k in prev_values if k != OUTSIDE_KEY and k not in rep["land"]]
+        moved = f"{pc.plural(len(gone), 'unit')} gone ({names_text(gone, None, 5)})" if gone else ""
+    fresh, how, bad = {}, {}, ""
+    refused = set() if refused is None else refused
+    others = lambda r: {x["date"] for x in reports if x is not r} | ({date} if date else set())          # noqa: E731
+    if moved:
+        missing = [r["date"] for r in reports if r["date"] not in layers]
+        for r in reports if not missing else ():
+            try:
+                fresh[r["date"]] = calc(r, layers[r["date"]][0])
+            except UserError as e:
+                bad = f" {str(e)[0].upper()}{str(e)[1:].rstrip('.')}."
+                missing.append(r["date"])
+                break
+        if not missing:
+            odd, edited = [], []
+            for i, r in enumerate(reports):
+                now, own = fresh[r["date"]], by_class(own_areas(prev_values, reports, i))
+                # (the areas per class of the whole report do not depend on the boundary)
+                if other_report(r, now):
+                    odd.append(r["date"])
+                elif layers[r["date"]][1] != "same" and differs({(): own}, {(): now["totals"]}, unit):
+                    h = own.get(HARVEST, 0.0), now["totals"].get(HARVEST, 0.0)
+                    after = by_class({k: v.get(reports[i + 1]["date"], {}) for k, v in prev_values.items()}).get(
+                        HARVEST, 0.0) if i + 1 < n else math.inf
+                    near = any(near_other({(): now["totals"]}, {(): own}, {(): by_class(own_areas(prev_values, reports, j))})
+                               for j in range(n) if j != i) or near_other({(): now["totals"]}, {(): own}, {(): rep["totals"]}) or \
+                        h[1] > h[0] and reports[i].get("kind") != "incremental" and h[1] >= after - eps_of(unit)
+                    if near if own_date(r, layers[r["date"]][0], others(r)) else own_numbers(now["totals"], prev_values, reports, i, rep):
+                        odd.append(r["date"])                    # (another report was saved under its name)
+                    else:
+                        edited.append(f"{layers[r['date']][0].name} was changed after the workbook of {dmy(r['date'])} was "
+                                      f"made (harvested {pc.area_text(h[0], unit)} -> {pc.area_text(h[1], unit)} {unit.text})")
+            if not odd:
+                for text in edited:
+                    pc.fixed(text, "it was counted as it is now")
+                pc.fixed(f"the boundary has changed since the last report: {moved}",
+                         f"the {pc.plural(n, 'earlier report')} ({', '.join(dmy(r['date']) for r in reports)}) "
+                         f"{'was' if n == 1 else 'were'} counted again from the layers with the new boundary")
+                new = replay({}, reports, {d: with_outside(x) for d, x in fresh.items()})
+                say_new_gaps(prev_values, new, reports, unit, warns, by_row=False)
+                return new, fresh
+            missing, fresh = odd, {}
+            refused.update(odd)
+        warn(warns, f"the boundary has changed since the last report: {moved}. The earlier numbers are of the old boundary "
+                    f"and could not be counted again (the layer of {', '.join(dmy(d) for d in missing)} was not "
+                    f"found, or {'it cannot be used' if bad else 'it was changed and may be another report now'}).{bad} Make the workbooks again from the "
+                    f"first report, or use the old boundary.")
+    for i, r in enumerate(reports):
+        d = r["date"]
+        path, state = layers.get(d, (None, None))
+        if state == "same" or path is None or moved:             # (another boundary: the units cannot be compared)
+            continue
+        try:
+            now = calc(r, path)
+        except UserError as e:
+            refused.add(d)
+            warn(warns, f"{path.name} was changed after the workbook of {dmy(d)} was made and cannot be read now; the stored "
+                        f"numbers are kept. {str(e)[0].upper()}{str(e)[1:]}")
+            continue
+        diff = differs(own_areas(prev_values, reports, i), with_outside(now), unit)
+        if not diff:
+            continue
+        dated = own_date(r, path, others(r))
+        why, remark = not_an_edit(prev_values, reports, i, now, rep, unit, dated)
+        if not (why and dated) and i and layers.get(reports[i - 1]["date"]) is None and now["over"]["other"] > 0:
+            why = (f"Polygons of two classes overlap in it, and the layer of the report before it ({dmy(reports[i - 1]['date'])}), "
+                   f"which says what was harvested there, was not found")
+        h_old = sum(v.get(HARVEST, 0.0) for v in own_areas(prev_values, reports, i).values())
+        h_new = now["totals"].get(HARVEST, 0.0)
+        text = (f"{path.name} was changed after the workbook of {dmy(d)} was made ({pc.plural(len(diff), 'row')} differ: "
+                f"{names_text([k for k, _ in diff], None, 5)}; harvested {pc.area_text(h_old, unit)} -> "
+                f"{pc.area_text(h_new, unit)} {unit.text})")
+        if why or other_report(r, now):
+            refused.add(d)
+        if why:
+            warn(warns, f"{text}. {why}; the stored numbers are kept." if "overlap" in why else
+                 f"{text}. {why}, so it {'may be another report, or a draft, saved under the same name' if 'lie between' in why else f'is probably not the report of {dmy(d)} any more'}; the stored numbers are kept. "
+                 f"Check the file. If it is the corrected report of {dmy(d)}, make the workbook of {dmy(d)} again from it, then the later ones.")
+            continue
+        if other_report(r, now):
+            warn(warns, f"{text}. Its area is so different that it may be another report; the stored numbers are kept. "
+                        f"Check the file.")
+            continue
+        fresh[d], how[d] = now, text
+        if remark:
+            warn(warns, f"{path.name} (the report of {dmy(d)}) was changed after its workbook was made. {remark}: harvested "
+                        f"stays harvested, so the earlier harvest is kept there. Check both reports.")
+    for d in fresh:
+        pc.fixed(how[d], "the history of this workbook was counted again from the layer as it is now")
+    if not fresh:
+        return prev_values, {}
+    new = replay(prev_values, reports, {d: with_outside(x) for d, x in fresh.items()})
+    say_new_gaps(prev_values, new, reports, unit, warns)
+    return new, fresh
+
+
+def other_report(entry, rep):
+    """True when a layer found for an earlier report has so different an area that it is another report."""
+    old, new = entry.get("total"), sum(rep["totals"].values())
+    return bool(old) and abs(new - old) > OTHER_REPORT * old
 
 
 KIND_TOL = 0.0005            # a report "equals" a previous area when it is within 0.05 % of the crop
@@ -4642,9 +6746,11 @@ def setup_fields(fields, fields_layer, field_id, field_columns, prev_meta, bound
                 f"the previous workbook has the sheet '{FIELD_SHEET}', made from the field survey layer "
                 f"{(pf.get('file') or {}).get('name', '?')}, but that file is not found any more at {pf.get('path')}. "
                 f"Give the field survey layer with --fields (its new place), so the sheet goes on.")
-        fields = stored.resolve()
         fields_layer = fields_layer or pf.get("layer")
+        others = [(q, what, pc.layer_kw(q).get("layer")) for q, what in ((boundary_file, "boundary"), (report, "report")) if q]
+        fields = pc.own_layers(others + [(pc.open_input(stored, "field survey").resolve(), "field survey", fields_layer)])[-1]
         pc.choose_layer(fields, fields_layer, "field survey", "--fields-layer")
+        pc.settle_crs([(q, what) for q, what, _ in others] + [(fields, "field survey")])
         n = f"the field survey layer of the previous workbook is used for the sheet '{FIELD_SHEET}': {fields.name}."
         print(f"NOTE: {n}")
         notes.append(n)
@@ -4674,9 +6780,15 @@ def setup_fields(fields, fields_layer, field_id, field_columns, prev_meta, bound
     pc.tick(f"reading the field survey layer ({name})")
     src = read_field_layer(fields, pc.layer_kw(fields).get("layer"))
     src["name"] = name
+    if pf and field_id:
+        ids = [match_field(c, src["fields"]) or c for c in id_list(field_id)]
+        if ids != id_list(field_id) and POLY_ID not in id_list(field_id):
+            pc.fixed(f"the id column {id_text(field_id)} is written {id_text(ids)} in the field survey layer {name}",
+                     "they are the same column")
+            field_id = ids
     id_col = resolve_field_id(src, field_id, name)
     if pf and field_columns is None:
-        stored_cols = pf.get("columns") or []
+        stored_cols = [match_field(c, src["fields"]) or c for c in pf.get("columns") or []]
         field_columns = [c for c in stored_cols if c in src["fields"]]
         lost = [c for c in stored_cols if c not in src["fields"]]
         if lost:
@@ -4693,12 +6805,13 @@ def setup_fields(fields, fields_layer, field_id, field_columns, prev_meta, bound
     if rb is not None and fb is not None:
         pc.check_same_place("report", Path(report).name, rcrs, rb, "field survey layer", name, lcrs, fb)
     fl = prepare_fields(src, id_col, columns, area_crs, workers, notes, assume_crs=lcrs)
-    field_notes(fl, unit, notes, warns)
     same = boundary_file is not None and Path(fields).resolve() == Path(boundary_file).resolve() and \
         pc.layer_kw(fields).get("layer") == pc.layer_kw(boundary_file).get("layer")
-    fl["want_levels"] = not same
+    fl["want_levels"], fl["same_layer"] = not same, same
+    field_notes(fl, unit, notes, warns)
+    fl["own_area"] = None if same else pc.own_area(fields)         # (the same layer: its line is the one of the boundary)
     fl["name"] = name
-    fmeta = {"path": str(fields), "file": file_sig(fields), "layer": pc.layer_kw(fields).get("layer"),
+    fmeta = {"path": str(pc.original(fields)), "file": file_sig(fields), "layer": pc.layer_kw(fields).get("layer"),
              "id": id_value(id_col), "columns": columns}
     return fl, fmeta
 
@@ -4728,7 +6841,59 @@ def run(boundary, levels, report, date, out, previous=None, utm=None, unit=None,
         allow_non_utm=False, pivot=True, boundary_layer=None, report_layer=None, workers=None,
         class_names=None, code_map=None, report_kind="auto", confirm_kind=None, empty_units=None,
         confirm_empty=None, level_titles=None, fields=None, fields_layer=None, field_id=None, field_columns=None,
-        language=None, decimals=None):
+        language=None, decimals=None, season_titles=False, first_report=False, earlier_complete=False):
+    """One run (see _run_checked for the arguments); every WARNING line printed during it is counted."""
+    args = dict(locals())
+    pc.enter_run()
+    warns, held = pc.warned_so_far(), []             # (what the check of the flags said belongs to this run)
+    _SAID.clear()
+    _HASH.clear()
+    _PLACED.clear()
+    try:
+        with contextlib.redirect_stdout(WarningTap(sys.stdout, warns)):
+            return _run_checked(warns=warns, held=held, **args)
+    finally:
+        for lock in held:
+            pc.release_lock(lock)
+
+
+def boundary_files(paths, report, fields=None, class_field=None):
+    """The files behind the boundary as given, for the checks every input gets: a folder gives its polygon layers, without
+    the report, the joined layers this tool wrote and the damaged files it does not need: (files, [(name, why)] of those)."""
+    out, bad, none = [], [], []
+    for p in paths:
+        if p.is_file():
+            out.append(p)
+            continue
+        for q in sorted(p.iterdir()) if p.is_dir() else ():
+            if q.suffix.lower() not in pc.VECTOR_EXTS or q.resolve() == report or q.stem.endswith(JOINED_SUFFIX):
+                continue
+            q = folder_layer(q, bad)
+            try:
+                if q is not None and pc.polygon_layers(pc.list_layers(q)) and not _looks_like_report(q, None):
+                    out.append(q.resolve())
+            except UserError:
+                if q.suffix.lower() == ".json":
+                    none.append((q.name, NO_LAYER))
+                else:
+                    bad.append((q, UserError(f"the boundary {q.name} is damaged or was not copied completely. Copy it again")))
+    return out, none + leave_out(bad, [(q, None) for q in out], fields, class_field)
+
+
+ROW_BYTES = 2048                 # disk for one row of the workbook (all sheets), generous
+
+
+def need_disk(out, layers, previous, both):
+    """Stop before the long work when the disk cannot hold the workbook: its rows and the history of the season."""
+    rows = sum(max(0, int(pc.vector_info(p).get("features") or 0)) for p in layers)
+    need = 10 * 1024 ** 2 + ROW_BYTES * rows + 2 * (previous.stat().st_size if previous and previous.is_file() else 0)
+    pc.need_disk(need * (2 if both else 1), out.parent, "the workbook")
+
+
+def _run_checked(boundary, levels, report, date, out, previous, utm, unit, class_field, allow_non_utm, pivot,
+                 boundary_layer, report_layer, workers, class_names, code_map, report_kind, confirm_kind, empty_units,
+                 confirm_empty, level_titles, fields, fields_layer, field_id, field_columns, language, decimals,
+                 season_titles, first_report, earlier_complete, warns, held):
     """boundary = one layer, or several files (one per level), a folder, or one file of stacked layers (a list of
     paths, or a text with several paths); levels = [{'field': name, 'title': title}] from the largest unit
     inwards (with several boundary files it may be empty: found automatically; see plan_boundary);
@@ -4740,7 +6905,11 @@ def run(boundary, levels, report, date, out, previous=None, utm=None, unit=None,
     pick_field_id); field_columns = the columns carried into the sheet (default: default_field_columns).
     language = 'en' or 'th' (the texts of the workbook) or 'both' (two workbooks from the same numbers, see
     language_paths) and decimals = decimals shown for areas; None = as in the previous workbook, else English and
-    AREA_DECIMALS."""
+    AREA_DECIMALS. unit and utm: None = as in the previous workbook, else acres and the UTM zone of the data.
+    season_titles = no column titles were given: the previous workbook's are used. first_report = the user said that
+    there is no previous report (no search for one). earlier_complete = the user said that the earlier report layers that
+    are found are all of the season (recover_previous). warns = the list of the warnings of the run, held = gets the
+    lock of the output."""
     if language is not None and language_choice(language) is None:
         raise UserError(f"language must be one of: {', '.join(LANGUAGES)} or {BOTH} (English, Thai or both); "
                         f"got {language!r}")
@@ -4751,32 +6920,18 @@ def run(boundary, levels, report, date, out, previous=None, utm=None, unit=None,
     if report_kind not in ("auto",) + KINDS:
         raise UserError("report kind must be auto, cumulative or incremental")
     pc.start_clock()
+    _ROLE.clear()
     t0 = time.time()
-    unit = pc.get_unit(unit)
-    report, out = Path(report).resolve(), Path(out).resolve()
+    unit_asked = pc.get_unit(unit) if unit is not None else None
+    unit = unit_asked or pc.get_unit(None)
+    pc.set_report_unit(unit)
+    out = pc.settle_output(out, exts=(".xlsx",))
+    report = pc.open_input(report, "report").resolve()
     b_paths = [p.resolve() for p in as_paths(boundary)]
     if not b_paths:
         raise UserError("give the boundary layer")
     previous = Path(previous).resolve() if previous else None
     workers = max(1, min(workers or pc.n_cpus(), pc.n_cpus()))
-    if out.suffix.lower() != ".xlsx":
-        raise UserError("the output must end with .xlsx")
-    if not out.parent.is_dir():
-        raise UserError(f"output folder does not exist: {out.parent}")
-    if not pc.folder_writable(out.parent):
-        raise UserError(f"cannot write in the output folder {out.parent}")
-    prev_read = None
-    if previous and language in (None, BOTH):
-        # read now: a previous workbook written as one of a pair makes this run 'both' too, and that decides the
-        # names of the files written (the two workbooks and the joined boundary)
-        prev_read = read_previous_all(previous)
-        if language is None and prev_read[0].get("languages"):
-            language = BOTH
-    for o in ([out] if language != BOTH else language_paths(out)[1].values()):
-        lock = excel_lock(o)
-        if lock:
-            raise UserError(f"the output {o.name} is open in another program ({lock}). Close it in Excel and run "
-                            f"again, or choose another output name.")
     single = len(b_paths) == 1 and not b_paths[0].is_dir()
     checks = [(report, "report", report_layer, "--report-layer")]
     if single:
@@ -4784,21 +6939,40 @@ def run(boundary, levels, report, date, out, previous=None, utm=None, unit=None,
     elif boundary_layer:
         raise UserError("--boundary-layer works only with one boundary file")
     if fields:
-        fields = Path(fields).resolve()
+        fields = pc.open_input(fields, "field survey").resolve()
         checks.append((fields, "field survey", fields_layer, "--fields-layer"))
     for p, what, lay, flag in checks:
         if not p.is_file():
             raise UserError(f"{what} file not found: {p}")
         if p.suffix.lower() not in pc.VECTOR_EXTS:
             raise UserError(f"the {what} layer must be a vector file. {pc.FORMAT_HINT}")
-        pc.choose_layer(p, lay, what, flag)
-    class_field = resolve_class_field(report, class_field)
+    own = dict(zip((what for _, what, _, _ in checks), pc.own_layers([(p, what, lay) for p, what, lay, _ in checks])))
+    report, fields = own["report"], own.get("field survey", fields)
+    if single:
+        b_paths = [own["boundary"]]
+    for _, what, lay, flag in checks:
+        pc.choose_layer(own[what], lay, what, flag)
+    season_fields = [x["field"] for x in ((peek_meta(previous) if previous else None) or {}).get("levels") or []]
+    b_files, left = ([], []) if single else boundary_files(
+        b_paths, report, [lv["field"] for lv in levels or []] or season_fields, class_field)
+    notes = []
+    if len(b_files) == 1 and len(b_paths) == 1:                     # a folder with one layer is that layer
+        b_paths = b_files
+        if left:
+            notes.append("boundary: left out " + "; ".join(f"{n} ({why})" for n, why in left) + ".")
+    roles = [(p, what) for what, p in own.items()] + [(p, "boundary") for p in b_files]
+    pc.settle_crs([x for i, x in enumerate(roles) if x[0] not in [p for p, _ in roles[:i]]])           # (one file, one line)
+    need_disk(out, ([] if single else [q for q in b_paths if q.is_file()]) + [p for w, p in own.items() if w != "report"],
+              previous, language == BOTH)
+    class_field = resolve_class_field(report, class_field,
+                                      code_map or ((peek_meta(previous) if previous else None) or {}).get("code_map"))
     levels = [dict(lv) for lv in (levels or [])]
-    notes, warns = [], []
+    fingerprint = ThreadPoolExecutor(1).submit(content_hash, report)          # (read beside the other work)
     rcrs = layer_crs(report)
     pc.tick("reading the boundary files" if not single else "looking at the boundary layer")
     plan = plan_boundary(b_paths, report, class_field, levels or None,
-                         pc.layer_kw(b_paths[0]).get("layer") if single else None, workers, fallback_crs=rcrs)
+                         pc.layer_kw(b_paths[0]).get("layer") if single else None, workers, fallback_crs=rcrs,
+                         season_fields=season_fields)
     if plan is None:
         boundary = b_paths[0]
         if not levels and fields and fields == boundary and \
@@ -4816,7 +6990,139 @@ def run(boundary, levels, report, date, out, previous=None, utm=None, unit=None,
         notes.extend(plan["notes"])
         bcrs, bb = plan_crs_bounds(plan)
         b_name = plan["levels"][-1]["name"]
-    date = dt.date.fromisoformat(str(date)).isoformat()
+    day, hint = parse_date(date)
+    if hint:
+        raise UserError(hint)
+    date = day.isoformat()
+
+    # ---- the previous workbook: found, or its history found again; its unit and projection hold for the season
+    want = [lv["field"] for lv in levels] if plan is None else [x["level"] for x in plan["levels"]]
+    prev, again, season, asked_previous = None, [], {}, previous
+    if previous:
+        try:
+            prev = read_previous_all(previous)
+        except NoHistory as e:
+            previous, (again, season) = None, recover_previous(previous, e, want, report, class_field, date, out,
+                                                               earlier_complete)
+    if earlier_complete and not season.get("assumed"):
+        notes.append("--earlier-reports-complete was not needed: the earlier reports of the season are known.")
+    if season.get("assumed"):
+        warn(warns, f"the earlier reports of the season are taken to be {', '.join(dmy(d) for d in season['assumed'])}, as you "
+                    f"said: only these layers were found. If one more was made, its harvest is in the wrong period, or missing "
+                    f"in the totals; then add its layer and run again.")
+    if prev:
+        twin = swapped_twin(previous, prev[0], want, out)
+        if twin is not None:
+            path, got, sure, gap = twin
+            has = ", ".join(x["field"] for x in prev[0]["levels"])
+            if sure:
+                pc.fixed(f"the previous workbook {previous.name} holds other rows ({has})",
+                         f"{path.name} next to it is used: the same report, with the rows of this run")
+            else:
+                warn(warns, f"the previous workbook {previous.name} holds other rows ({has}); {path.name} next to it "
+                            f"has the rows of this run and the same date and is used, but the two were made from "
+                            f"different versions of the report "
+                            f"({pc.area_text(gap / pc.get_unit(got[0]['unit']).m2, pc.get_unit(got[0]['unit']))} "
+                            f"{pc.get_unit(got[0]['unit']).text} apart). Check which one is right.")
+                pc.area_gap()
+            previous, prev, season_titles = path, got, True
+        kind_of = recount_other_kind(previous, prev[0], want, report, class_field, date, out) if twin is None else None
+        if kind_of is not None:
+            has = ", ".join(x["field"] for x in prev[0]["levels"])
+            merged = merged_by_hand(previous, prev[0])
+            if isinstance(kind_of, NoHistory):
+                what = (f"was merged by hand: of the two histories only the one of the other rows ({has}) is still in its hidden sheet; "
+                        f"this run needs {', '.join(want)}" if merged else
+                        f"has the level fields {has} but this run uses {', '.join(want)}. "
+                        + swap_hint([x["field"] for x in prev[0]["levels"]], want).rstrip(". "))
+                e = NoHistory(f"the previous workbook {previous.name} {what}. {str(kind_of).lstrip('. ')}")
+                e.other = kind_of.other
+                raise e
+            again, season = kind_of
+            season["why"] = f"{'was merged by hand and ' if merged else ''}holds only the history of other rows ({has})"
+            m2 = pc.get_unit(prev[0]["unit"]).m2
+            season["stored"] = {x["date"]: {c: v * m2 for c, v in by_class({k: v.get(x["date"], {}) for k, v in prev[1].items()}).items()}
+                                for x in again}
+            previous = prev = None
+    if again:                                    # the settings of the season, as far as they are known
+        if unit_asked is None and season.get("unit"):
+            unit = pc.get_unit(season["unit"])
+            pc.set_report_unit(unit)
+        kept = [f"areas in {unit.text}"] if season.get("unit") else []
+        if language is None and season.get("language"):
+            language = season["language"]
+            kept.append(f"the workbook in {CHOICE_TEXT[language]}")
+        if decimals is None and season.get("decimals") is not None:
+            decimals = check_decimals(season["decimals"])
+        utm, code_map = utm or season.get("crs"), code_map or season.get("code_map")
+        titles_ = season.get("titles") or []
+        if season_titles and plan is None and len(titles_) == len(levels) and all(titles_) and \
+                all(lv["title"] == lv["field"] for lv in levels):
+            levels = [dict(lv, title=t) for lv, t in zip(levels, titles_)]
+            kept.append(f"the column titles {', '.join(titles_)}")
+        if kept:
+            notes.append(f"as in the workbooks of the season before: {'; '.join(kept)}.")
+        if unit_asked is None and not season.get("unit"):
+            warn(warns, f"the unit of the previous workbook {asked_previous.name} is not known: this workbook is in "
+                        f"{unit.text}. If the season uses another one, run again with --unit.")
+        if fields is None and season.get("fields") is True:
+            warn(warns, f"the previous workbook {asked_previous.name} has the sheet '{FIELD_SHEET}', but it does not say any "
+                        f"more which field survey layer it was made from: this workbook has no such sheet. Run again "
+                        f"with --fields and the field survey layer; its history is then counted again too.")
+        if season.get("extra"):
+            warn(warns, f"the previous workbook {asked_previous.name} does not name the report of "
+                        f"{', '.join(dmy(d) for d in season['extra'])}, although a layer of that date lies in the folder: that layer is "
+                        f"not counted. If it is a report of this season, its harvest is in the wrong period now; then make its "
+                        f"workbook first.")
+        if season.get("names"):
+            warn(warns, f"the classes named {', '.join(repr(x) for x in season['names'])} in the previous workbook have their "
+                        f"code as name now. Give the names with --class-names, e.g. 282=Cloud.")
+    if prev:
+        for n in check_previous(prev[0], [{"field": f} for f in want], date, boundary if plan is None else joined_path(
+                out if language != BOTH else language_paths(out)[0])):
+            notes.append(n)
+        other = swapped_day_month(date, [r["date"] for r in prev[0]["reports"]])
+        two_ways = bool(other) and any(day == dt.date(int(m[3]), int(m[2]), int(m[1])) for m in DATE_DMY.finditer(Path(report).stem))
+        if season_break(prev[0], date) == "sure" and not two_ways:        # (a date in a name that can be read two ways proves nothing)
+            raise wrong_season(previous, last_report(prev[0])["date"], date, unique_folders(previous, report, out), want,
+                               f" The date was read as {month_text(date)}; if you mean {month_text(other)}, type {other.isoformat()}."
+                               if other else "")
+        if other:
+            warn(warns, f"the report date was read as {month_text(date)}. If you mean {month_text(other)}, which fits the "
+                        f"other reports better, type {other.isoformat()}."
+                        + (f" Read as {month_text(date)} it is {days_between(last_report(prev[0])['date'], date)} days after the last report, so it would be "
+                           f"of another season." if two_ways and season_break(prev[0], date) else ""))
+            prev[0]["two_ways"] = two_ways
+        if language is None and prev[0].get("languages"):
+            language = BOTH
+        if unit_asked is not None and unit_asked.key != prev[0]["unit"]:
+            convert_history(*prev[:2], prev[3], unit_asked)
+            if decimals is None:
+                decimals = default_decimals(unit_asked)
+        unit = pc.get_unit(prev[0]["unit"])
+        pc.set_report_unit(unit)
+    for o in ([out] if language != BOTH else language_paths(out)[1].values()):
+        if excel_lock(o):
+            pc.fixed(f"the output {o.name} is open in Excel", "the result is written beside it, with _new_ and the time "
+                     "in its name")
+            out = pc.beside(out, stamp=True)
+            break
+    out, lock = pc.claim_output(out)
+    held.append(lock)
+    outs = [out] if language != BOTH else list(language_paths(out)[1].values())
+    if asked_previous is None and not first_report:
+        older = [(p, m) for p, m in find_workbooks(unique_folders(report, out), outs, want)
+                 if last_report(m)["date"] < date]
+        near = [x for x in older if days_between(last_report(x[1])["date"], date) <= SEASON_GAP_DAYS]
+        if older and not near:
+            p, m = older[0]
+            notes.append(f"{p.name} in the folder ends on {dmy(last_report(m)['date'])}, "
+                         f"{days_between(last_report(m)['date'], date)} days before this report: taken as another season.")
+        if near:
+            p, m = near[0]
+            warn(warns, f"no previous workbook was given, so this is taken as the first report of a season. Found: {p.name} "
+                        f"(last report {dmy(last_report(m)['date'])}). If this report goes on with that season, run "
+                        f"again with --previous {p.name}.")
     assume = {}
     if not rcrs and not bcrs:
         raise UserError("neither the report nor the boundary layer has a coordinate system (.prj missing)")
@@ -4836,7 +7142,14 @@ def run(boundary, levels, report, date, out, previous=None, utm=None, unit=None,
     pc.check_degrees("boundary layer", b_name, bcrs or rcrs, bb, declared=bool(bcrs))
     if rb is not None and bb is not None:
         pc.check_same_place("report", report.name, rcrs or bcrs, rb, "boundary layer", b_name, bcrs or rcrs, bb)
-    area_crs = pc.resolve_area_crs(utm, rcrs or bcrs, bounds, allow_non_utm)
+    if prev:
+        area_crs = pyproj.CRS(prev[0]["crs"])
+        asked = pc.resolve_area_crs(utm, rcrs or bcrs, bounds, True, False) if utm is not None else area_crs
+        if asked != area_crs:
+            pc.fixed(f"the season uses {pc.crs_label(area_crs)} for areas, this run asked for {pc.crs_label(asked)}",
+                     f"{pc.crs_label(area_crs)} is used")
+    else:
+        area_crs = pc.resolve_area_crs(utm, rcrs or bcrs, bounds, allow_non_utm)
     sources, cut = None, False
     if plan is not None:
         pc.tick(f"joining {len(plan['levels'])} boundary levels")
@@ -4863,18 +7176,17 @@ def run(boundary, levels, report, date, out, previous=None, utm=None, unit=None,
             assume.pop("boundary")
 
     prev_meta, prev_values, labels, prev_fvalues = None, {}, {}, None
-    if previous:
+    if prev:
         if previous in ([out] if language != BOTH else language_paths(out)[1].values()):
             notes.append(f"the new workbook replaces the previous one ({previous.name}); its history is carried "
                          f"over.")
             print(f"NOTE: {notes[-1]}")
-        prev_meta, prev_values, read_lab, prev_fvalues = prev_read or read_previous_all(previous)
-        if plan is not None and all(lv["title"] == lv["field"] for lv in levels):     # titles of the season
-            old = {x["field"]: x.get("title") for x in prev_meta["levels"]}
-            levels = [dict(lv, title=old.get(lv["field"]) or lv["title"]) for lv in levels]
-        for n in check_previous(prev_meta, levels, unit, area_crs, date, boundary):
-            print(f"NOTE: {n}")
-            notes.append(n)
+        prev_meta, prev_values, read_lab, prev_fvalues = prev
+        if (plan is not None or season_titles) and all(lv["title"] == lv["field"] for lv in levels):    # titles of
+            # the season
+            old = [x.get("title") for x in prev_meta["levels"]]
+            levels = [dict(lv, title=t if t and t != x["field"] else lv["title"])
+                      for lv, t, x in zip(levels, old, prev_meta["levels"])]
         prev_map = prev_meta.get("code_map") or {}
         if code_map and dict(code_map) != dict(prev_map):
             raise UserError(f"the previous workbook reads the classes as: {code_map_text(prev_map) or '82 = harvested'}"
@@ -4900,6 +7212,8 @@ def run(boundary, levels, report, date, out, previous=None, utm=None, unit=None,
                 print(f"NOTE: {n}")
                 notes.append(n)
 
+    if again:
+        labels = merge_labels(season.get("labels"), {})
     language = language or "en"
     decimals = default_decimals(unit) if decimals is None else decimals
 
@@ -4914,13 +7228,17 @@ def run(boundary, levels, report, date, out, previous=None, utm=None, unit=None,
                 print(f"NOTE: {n}")
                 notes.append(n)
 
-    fl, fmeta = setup_fields(fields, fields_layer, field_id, field_columns, prev_meta, b_paths[0] if single else None,
+    fl, fmeta = setup_fields(fields, fields_layer, field_id, field_columns,
+                             {"fields": season["fields"]} if isinstance(season.get("fields"), dict) else prev_meta, b_paths[0] if single else None,
                              report, rcrs or bcrs, rb, area_crs, workers, notes, warns, unit)
+    if again:                   # no workbook, but the layers of the earlier reports: their numbers are counted again
+        prev_meta = {"reports": again, "levels": levels, "unit": unit.key, "crs": crs_text(area_crs), "again": True,
+                     "empty_units": season.get("empty_units") or "keep", "why": season.get("why"), "stored": season.get("stored")}
     if fl is not None:
         fl["prev"] = prev_fvalues
 
-    info = {"boundary": str(boundary), "report": str(report), "out": str(out), "date": date,
-            "boundary_sources": [str(p) for p in b_paths] if plan is not None else None,
+    info = {"boundary": str(pc.original(boundary)), "report": str(pc.original(report)), "out": str(out), "date": date,
+            "boundary_sources": [str(pc.original(p)) for p in b_paths] if plan is not None else None,
             "previous": str(previous) if previous else None, "utm": crs_text(area_crs), "unit": unit.key,
             "levels": levels, "class_field": class_field, "pivot": bool(pivot),
             "boundary_layer": pc.layer_kw(boundary).get("layer"), "report_layer": pc.layer_kw(report).get("layer"),
@@ -4936,7 +7254,8 @@ def run(boundary, levels, report, date, out, previous=None, utm=None, unit=None,
     try:
         res = _run(boundary, levels, report, date, out, previous, area_crs, unit, class_field, pivot, workers,
                    prev_meta, prev_values, labels, notes, warns, assume, t0, code_map, report_kind, confirm_kind,
-                   empty_units, confirm_empty, sources, fl, fmeta, cut, language, decimals)
+                   empty_units, confirm_empty, sources, fl, fmeta, cut, language, decimals, fingerprint,
+                   asked_previous)
     except KeyboardInterrupt:
         save_last_run(dict(info, status="interrupted"))
         raise
@@ -4950,14 +7269,65 @@ def run(boundary, levels, report, date, out, previous=None, utm=None, unit=None,
 def _run(boundary, levels, report, date, out, previous, area_crs, unit, class_field, pivot, workers,
          prev_meta, prev_values, labels, notes, warns, assume, t0, code_map=None, report_kind="auto",
          confirm_kind=None, empty_units=None, confirm_empty=None, sources=None, fl=None, fmeta=None, cut=False,
-         language="en", decimals=AREA_DECIMALS):
+         language="en", decimals=AREA_DECIMALS, fingerprint=None, asked_previous=None):
     fields = [lv["field"] for lv in levels]
     code_map = dict(code_map or {})
     if code_map:
         n = f"{code_map_text(code_map)} (as chosen for this season)."
         print(f"NOTE: {n}")
         notes.append(n)
-    rep = compute_report(boundary, fields, report, class_field, area_crs, unit, workers, notes, assume, code_map, fl)
+    area = lambda v: f"{pc.area_text(v, unit)} {unit.text}"          # noqa: E731
+
+    # ---- the layers of the earlier reports, where they are still found
+    folders = unique_folders(asked_previous, previous, report, out)
+    entries = sorted((prev_meta or {}).get("reports") or [], key=lambda r: r["date"])
+    now_file = report_file(report, fingerprint.result() if fingerprint is not None else None)
+    layers = {r["date"]: x for r in entries for x in [find_layer(r, folders, report, entries, now_file)] if x}
+
+    here = Path(boundary).resolve()
+    layers = {d: (pc.own_layers([(boundary, "boundary", layer_name(boundary)), (x[0], "earlier report", entry_layer(
+        next(r for r in entries if r["date"] == d)))])[-1] if x[0].resolve() == here else x[0], x[1])
+        for d, x in layers.items()}                          # (the boundary and that report are two layers of one file)
+
+    around = [(Path(boundary), "boundary"), (Path(report), "report")]          # where an earlier layer must lie
+
+    def harvest_of(entry):
+        """The harvested land of an earlier report (EarlierHarvest), or None without its layer."""
+        if entry["date"] not in layers:
+            return None
+        path = layers[entry["date"]][0]
+        try:
+            with reading_layer(path, entry_layer(entry), others=around):
+                field = resolve_class_field(path, entry.get("class_field"))
+            return EarlierHarvest(path, field, area_crs, layer_crs(report) or layer_crs(boundary), code_map, workers,
+                                  entry_layer(entry), around)
+        except UserError:
+            return None
+    names, recounted, refused, counted, doubt = {}, {}, set(), {}, None
+
+    def calc(entry, path):
+        """The areas of an earlier report, counted now from its layer by the rules of its own run: land in two
+        polygons of two classes stays 82 where the report before it says so."""
+        if entry["date"] not in counted:
+            pc.tick(f"counting the report of {dmy(entry['date'])} again ({path.name})")
+            i = [r["date"] for r in entries].index(entry["date"])
+            crs_ = layer_crs(report) or layer_crs(boundary)
+            old = harvest_of(entries[i - 1]) if i else None
+            with only_important(), reading_layer(path, entry_layer(entry), others=around):
+                counted[entry["date"]] = compute_report(
+                    boundary, fields, path, resolve_class_field(path, entry.get("class_field")), area_crs, unit, workers, None,
+                    {**(assume or {}), "report": crs_}, code_map, dict(fl, want_levels=False) if fl is not None else None, old,
+                    compare=False)
+        got = dict(counted[entry["date"]])
+        rename_units(got, names, fl=None)
+        return got
+
+    earlier, older = harvest_of(entries[-1]) if entries else None, None
+    if entries and earlier is None:              # what an older report shows as harvested must be harvested now too
+        older = next((r for r in reversed(entries[:-1]) if layers.get(r["date"], (None, ""))[1] == "same" and harvest_of(r) is not None), None)
+        earlier = harvest_of(older) if older else None
+    rep = compute_report(boundary, fields, report, class_field, area_crs, unit, workers, notes, assume, code_map, fl,
+                         earlier)
     if not rep["n_crop"]:
         raise UserError(f"the report {report.name} holds no polygon with an area: nothing to count.")
     if not rep["values"]:
@@ -4965,40 +7335,120 @@ def _run(boundary, levels, report, date, out, previous, area_crs, unit, class_fi
             f"no crop of the report {report.name} lies inside the boundary layer {boundary.name}: the two files "
             f"cover different places. Check that they belong to the same area and that both have their real "
             f"coordinate system.")
-    if rep["dup_same"] > 0:
-        n = (f"the report holds exact copies of polygons with the same class ({pc.area_text(rep['dup_same'], unit)} "
-             f"{unit.text}); each is counted once.")
-        print(f"NOTE: {n}")
-        notes.append(n)
-    if rep["dup_other"] > 0:
-        warn(warns, f"the report holds the same polygon twice with DIFFERENT classes "
-                    f"({pc.area_text(rep['dup_other'], unit)} {unit.text}); both are counted, so that area is in "
-                    f"the table twice. Remove the wrong copy from the report.")
-    if rep["shared"] - rep["dup_other"] > max(0.01, 1e-5 * sum(rep["totals"].values())):
-        warn(warns, f"polygons of the report overlap each other: at least "
-                    f"{pc.area_text(rep['shared'] - rep['dup_other'], unit)} {unit.text} are counted twice (the tool "
-                    f"cannot know which polygon is right). Clean the report so that its polygons do not overlap.")
-    elif rep["too_much"] > 0:
-        warn(warns, f"some boundary units hold more crop than land ({pc.area_text(rep['too_much'], unit)} "
-                    f"{unit.text} too much): polygons of the report overlap each other and are counted twice. "
-                    f"Dissolve or clean the report.")
-    cs = rep["codes"]
-    if HARVEST not in cs:
-        others = [c for c in cs if c not in (REMAIN, HARVEST)]
-        if others:
-            warn(warns, f"the report holds no class 82 (harvested); its classes are {', '.join(cs)}. Every class "
-                        f"other than 82 is counted as remaining, so harvested = 0. If another class means "
-                        f"harvested, run again and name it (question mode asks; flags: --harvested-code).")
-    if rep["overlap"] > 0:
-        n = (f"boundary polygons overlap each other ({pc.area_text(rep['overlap'], unit)} {unit.text} in all); "
-             f"crop there is counted once, for the polygon that comes first in the boundary file.")
-        print(f"NOTE: {n}")
-        notes.append(n)
+    end = entries[-1] if entries else None
+    unsure = end is not None and layers.get(end["date"], (None, "same"))[1] != "same"      # (may be another report by now)
+    if not unsure:
+        say_report_faults(rep, unit, warns, notes)
+    named = {c for c, _ in labels}
+    odd = [c for c in rep["codes"] if c not in (REMAIN, HARVEST, CLOUD, "282") and c not in named]
+    if odd and HARVEST in rep["codes"]:                 # (without class 82 the classes were listed above)
+        warn(warns, "the report holds " + ", ".join(f"class {c} ({area(rep['totals'][c])})" for c in odd) + ": not a class "
+                    "of the harvest report. It has its own column and is counted as remaining. Check it, or name it with "
+                    f"--class-names {odd[0]}=NAME.")
+    units_with_faults(rep, levels, unit, warns, notes)
     file_total = sum(rep["totals"].values())
     eps = 0.5 * 10 ** -unit.decimals
 
     # ---- checks against the previous workbook
     kind = "cumulative"
+    if prev_meta:
+        names = unit_renames(rep["all_keys"], list(prev_values) + [tuple(k) for k, _ in prev_meta.get("unit_areas") or []])
+        if names:
+            some = next(iter(names.items()))
+            held = sum(sum(rep["values"].get(k, {}).values()) for k in names)
+            pc.fixed(f"{pc.plural(len(names), 'unit name')} {'is' if len(names) == 1 else 'are'} written another way than in "
+                     f"the previous workbook (e.g. '{key_name(some[0], levels)}' / '{key_name(some[1], levels)}')",
+                     f"matched ({area(held)} of crop), named as in the previous workbook")
+            rename_units(rep, names, fl)
+        if not prev_meta.get("again"):
+            prev_values = settle_rename(rep, prev_meta, prev_values, fl, boundary, fields, area_crs, unique_folders(
+                asked_previous, previous, boundary, report, out), workers, (assume or {}).get("boundary"), unit)
+        if prev_meta.get("again"):
+            prev_values, recounted = count_again(entries, calc, layers, eps_of(unit))
+            say_new_gaps({}, prev_values, entries, unit, warns, by_row=False)
+            pc.fixed(f"the previous workbook {Path(asked_previous).name} {prev_meta.get('why') or 'has no history that can be read'}",
+                     f"the history was counted again from {pc.plural(len(entries), 'earlier report layer')}: "
+                     + ", ".join(f"{layers[r['date']][0].name} ({dmy(r['date'])})" for r in entries))
+
+            def two_versions(d, gap, old, new, when=""):
+                warn(warns, f"that workbook and the layer {layers[d][0].name} were made from different versions of the report of {dmy(d)} "
+                            f"({area(gap)} apart in one class; harvested {area(old)}{when} in the workbook, "
+                            f"{area(new)} in the layer). The layer is used. Check which one is right.")
+                pc.area_gap()
+            told = set()
+            for d, old in (prev_meta.get("stored") or {}).items():
+                new = by_class({k: v.get(d, {}) for k, v in prev_values.items()})
+                gap = max(abs(old.get(c, 0.0) / unit.m2 - new.get(c, 0.0)) for c in {*old, *new, HARVEST})
+                if gap > max(TOTAL_TOL_ABS, CHECK_TOL_REL * sum(new.values())):
+                    two_versions(d, gap, old.get(HARVEST, 0.0) / unit.m2, new.get(HARVEST, 0.0))
+                    told.add(d)
+
+            @functools.lru_cache(None)
+            def went_back(i):
+                """The land that the reports before the report i show as harvested and it does not (inf: not known)."""
+                last = max((j for j in range(1, i + 1) if entries[j]["kind"] != "incremental"), default=0)
+                lands = [harvest_of(r) for r in entries[:last + 1]] if last else []
+                if any(x is None or x.geoms() is None for x in lands):
+                    return math.inf
+                return sum(max(0.0, float(shapely.area(x.geoms()).sum() - shapely.area(x.shared(lands[-1].geoms())).sum()))
+                           for x in lands[:-1]) / unit.m2
+            # the harvest that the visible sheets of that workbook show
+            histories = [(prev_values, rep["all_keys"], len(levels))]
+            if fl is not None:
+                histories.append((replay({}, entries, {d: with_outside(x, True) for d, x in recounted.items()}), fl["ids"], len(fl["id_cols"])))
+            for d, old, new in shown_against_layers(shown_harvest(asked_previous), entries, told, histories, unit, went_back):
+                two_versions(d, abs(old - new), old, new, " in that period" if d != entries[0]["date"] else "")
+        else:
+            prev_values, recounted = mend_history(prev_meta, prev_values, rep, calc, layers, unit, warns, date, refused)
+            changes = boundary_changes(prev_meta.get("unit_areas") or [], rep["land"], unit)
+            if unsure and end["date"] not in recounted and (changes or end["date"] in refused):
+                # its harvest beyond the stored numbers is not sure; the harvest of the last report that is sure always is
+                path, extra = layers[end["date"]][0], None
+                if not changes:                                           # (else the stored units are other ones)
+                    try:
+                        there, own = with_outside(calc(end, path)), own_areas(prev_values, entries, len(entries) - 1)
+                        extra = {k: max(0.0, there.get(k, {}).get(HARVEST, 0.0) - own.get(k, {}).get(HARVEST, 0.0)) for k in rep["back"]}
+                    except UserError:
+                        pass
+                proven = {k: v - extra[k] for k, v in rep["back"].items() if v > extra[k]} if extra is not None else {}
+                sure = next((h for r in reversed(entries[:-1]) if r["date"] in recounted or layers.get(r["date"], (None, ""))[1] == "same"
+                             for h in [harvest_of(r)] if h is not None and h.geoms() is not None), None)
+                if sure is not None:
+                    with only_important():
+                        rep = compute_report(boundary, fields, report, class_field, area_crs, unit, workers, None, assume, code_map, fl,
+                                             earlier.with_land_of(sure) if earlier is not None else sure, sure=sure)
+                    rename_units(rep, names, fl)
+                every = rep["back"]
+                rep["back"] = {k: v for k in every for v in [max(proven.get(k, 0.0), rep["back_sure"].get(k, 0.0))] if v > 0}
+                doubt = {"file": path.name, "back": {k: v - rep["back"].get(k, 0.0) for k, v in every.items() if v > rep["back"].get(k, 0.0)}}
+                if rep["over"]["fight"] > eps:
+                    warn(warns, f"{area(rep['over']['fight'])} of this report are drawn as harvested (82) and as another class. What was harvested "
+                                f"there before was read from {path.name}, and it is not certain that it is still the report of {dmy(end['date'])}: "
+                                f"{area(rep['over']['kept'])} stay harvested by it. The harvested area can be wrong by up to "
+                                f"{area(max(rep['over']['kept'], rep['over']['fight'] - rep['over']['kept']))}. Take the overlaps out of this report, or "
+                                f"put the right file back, and run again.")
+            swapped = [] if changes and len(recounted) == len(entries) else exchanged_names(rep, prev_meta)
+            if swapped:
+                say_exchanged(swapped, levels, warns)
+        if fl is not None:
+            old_f = match_ids(fl.get("prev"), fl["ids"])
+            if prev_meta.get("again"):
+                old_f = {}
+            if old_f is not None and recounted:
+                fl["prev"] = replay(old_f, entries, {d: with_outside(x, True) for d, x in recounted.items()})
+        for r in entries:
+            if r["date"] in recounted:
+                x = recounted[r["date"]]
+                more = [HARVEST] if r.get("kind") == "incremental" and HARVEST not in x["codes"] else []
+                path = layers[r["date"]][0]
+                with reading_layer(path, entry_layer(r)):
+                    r.update(codes=sorted(x["codes"] + more, key=natural_key), total=sum(x["totals"].values()),
+                             file=report_file(path))
+        prev_meta["reports"] = entries
+        if prev_meta.get("again") and fl is not None:
+            prev_meta["fields"] = dict(fmeta, first_date=entries[0]["date"])
+    if unsure:
+        say_report_faults(rep, unit, warns, notes)
     values = {k: dict(v) for k, v in prev_values.items()}
     reports = list(prev_meta["reports"]) if prev_meta else []
     if prev_meta:
@@ -5012,6 +7462,27 @@ def _run(boundary, levels, report, date, out, previous, area_crs, unit, class_fi
         if sum(rep["outside"].values()):
             now_rows[OUTSIDE_KEY] = sum(rep["outside"].values())
         kind, sure, kfacts = detect_kind(now_rows, prev_tot, prev_harv, eps)
+        twins = [r["date"] for r in reports if same_file(r.get("file"), now_file) and (
+            (r.get("file") or {}).get("hash") or (r.get("file") or {}).get("mtime") == now_file.get("mtime"))]
+        repeated = bool(twins) or same_areas(prev_values, pd_, rep, unit)
+        if repeated:
+            warn(warns, f"this report has exactly the areas of the report of {dmy(max(twins) if twins else pd_)}"
+                        f"{' (it is the same file)' if twins else ''}. Is it the new one?")
+        if not sure and rep["seen"] is not None and (rep["seen"] >= 0.9 or rep["seen"] <= 0.1):
+            kind, sure = ("cumulative" if rep["seen"] >= 0.9 else "incremental"), True
+            n = (f"the areas do not tell the kind of this report, but {100 * rep['seen']:.0f} % of the land harvested before "
+                 f"lies in it, so it is {kind}.")
+            print(f"NOTE: {n}")
+            notes.append(n)
+        if not sure:                                        # (units with other names: the rows cannot tell, the totals can)
+            room = max(KIND_TOL * prev_T, TOTAL_TOL_ABS, eps)
+            fits = [k for k, t in (("cumulative", prev_T), ("incremental", prev_R)) if abs(file_total - t) <= room]
+            if len(fits) == 1:
+                kind, sure = fits[0], True
+                n = (f"the rows do not tell the kind of this report, but its area ({area(file_total)}) is "
+                     f"{'the whole crop' if kind == 'cumulative' else 'the cane still remaining'} of {dmy(pd_)}, so it is {kind}.")
+                print(f"NOTE: {n}")
+                notes.append(n)
         facts = {"report": file_total, "previous_total": prev_T, "previous_harvested": prev_h,
                  "previous_remaining": prev_R, "previous_date": pd_, "unit": unit, **kfacts}
         if report_kind in KINDS:
@@ -5021,7 +7492,10 @@ def _run(boundary, levels, report, date, out, previous, area_crs, unit, class_fi
         elif not sure:
             a_ = lambda v: pc.area_text(v, unit)          # noqa: E731
             raise UserError(
-                f"cannot tell whether this report is cumulative or incremental. Its area is {a_(file_total)} "
+                f"cannot tell whether this report is cumulative or incremental"
+                f"{unsure_why(now_rows, prev_tot, prev_harv, prev_values, pd_, area)}"
+                + (f"; {days_between(pd_, date)} days lie between the two reports, so the previous workbook may be of "
+                   f"another season" if days_between(pd_, date) > SEASON_GAP_DAYS else "") + f". Its area is {a_(file_total)} "
                 f"{unit.text}; the whole crop on {dmy(pd_)} was {a_(prev_T)} and the cane still remaining was "
                 f"{a_(prev_R)}. Of the {a_(prev_h)} {unit.text} harvested before, the rows holding "
                 f"{a_(kfacts['fits_cumulative'])} look cumulative (the whole crop of the row is in the report again), "
@@ -5049,14 +7523,16 @@ def _run(boundary, levels, report, date, out, previous, area_crs, unit, class_fi
         # that were fully harvested before have nothing remaining, so they are not in this list)
         new = [k for k in now_tot if now_tot[k] >= eps and prev_tot.get(k, 0.0) < eps]
         if gone:
+            held = sum(prev_harv.get(k, 0.0) for k in gone)
             warn(warns, f"{pc.plural(len(gone), 'row')} of the previous workbook {'has' if len(gone) == 1 else 'have'} "
-                        f"no crop in this report (kept with zeros): " + names_text(gone, levels))
+                        f"no crop in this report " + (f"(kept: {area(held)} harvested there before stay in the totals): "
+                                                      if held >= eps else "(kept with zeros): ") + names_text(gone, levels))
         if new:
             warn(warns, f"{pc.plural(len(new), 'row')} {'is' if len(new) == 1 else 'are'} new in this report "
                         f"(zeros for the earlier reports): " + names_text(new, levels))
         changed = [c for c in changed if c[0] not in gone and c[0] not in new]
         if changed:
-            changed.sort(key=lambda c: -abs(c[2] - c[1]))
+            changed.sort(key=lambda c: (-round(abs(c[2] - c[1]), 6), key_name(c[0], levels)))
             items = [f"{key_name(k, levels)} {pc.area_text(a, unit)} -> {pc.area_text(b, unit)} "
                      f"({'+' if b >= a else ''}{pc.area_text(b - a, unit)})" for k, a, b in changed[:10]]
             more = f" and {len(changed) - 10} more" if len(changed) > 10 else ""
@@ -5065,6 +7541,7 @@ def _run(boundary, levels, report, date, out, previous, area_crs, unit, class_fi
                  + (". An incremental report should cover exactly what was remaining in each row; check the report."
                     if kind == "incremental" else
                     ". Cumulative reports should keep each row's total; check the report."))
+            pc.area_gap()
 
     # ---- add this report
     now = {k: dict(v) for k, v in rep["values"].items()}
@@ -5074,26 +7551,27 @@ def _run(boundary, levels, report, date, out, previous, area_crs, unit, class_fi
     if prev_meta and kind == "incremental":
         # stored like a cumulative report: harvested so far = harvested before + harvested in this report, so every
         # later step (periods, totals, dashboard) works the same for both kinds
-        for k, v in prev_values.items():
-            before = v.get(pd_, {}).get(HARVEST, 0.0)
-            if before:
-                row = now.setdefault(k, {})
-                row[HARVEST] = row.get(HARVEST, 0.0) + before
-                carried += before
+        carried = add_before(now, prev_values, pd_)
     for k, v in now.items():
         values.setdefault(k, {})[date] = v
+    total_changed = False
     if prev_meta:
         whole = file_total + carried
+        total_changed = abs(whole - prev_T) > max(KIND_TOL * prev_T, eps)
         if abs(whole - prev_T) > max(KIND_TOL * prev_T, eps):
-            warn(warns, f"the whole crop area changed from {pc.area_text(prev_T, unit)} on {dmy(pd_)} to "
+            warn(warns, f"the whole crop area changed (gap {pc.area_text(abs(whole - prev_T), unit)} {unit.text}, "
+                        f"{100 * abs(whole - prev_T) / prev_T if prev_T else 100:.2f} %) from {pc.area_text(prev_T, unit)} on {dmy(pd_)} to "
                         f"{pc.area_text(whole, unit)} {unit.text} "
                         f"({'+' if whole >= prev_T else ''}{pc.area_text(whole - prev_T, unit)}), with this report "
                         f"read as {kind.upper()}. If crop was really added or removed this is right; if not, the "
-                        f"report may be of the other kind (--report-kind) and the harvested areas would be wrong.")
+                        f"report may be of the other kind (--report-kind) and the harvested areas would be wrong"
+                        + (cloud_hint(prev_values, pd_, prev_T - whole, area) if kind == "incremental" else "") + ".")
+            pc.area_gap()
     codes = list(rep["codes"])
     if carried and HARVEST not in codes:
         codes = sorted(codes + [HARVEST], key=natural_key)
-    reports.append({"date": date, "codes": codes, "file": file_sig(report), "class_field": class_field,
+    reports.append({"date": date, "codes": codes, "class_field": class_field, "layer": pc.layer_kw(report).get("layer"),
+                    "file": now_file,
                     "total": file_total, "kind": kind if prev_meta else "first"})
     reports.sort(key=lambda r: r["date"])
     tab = Table3(values, reports, levels, labels, unit, rep["all_keys"])
@@ -5112,6 +7590,15 @@ def _run(boundary, levels, report, date, out, previous, area_crs, unit, class_fi
     tab.levels_titles = [lv["title"] for lv in levels]
     tab.shown_dec = decimals                 # numbers as the workbook shows and computes them (Table3.numbers)
     fs = None
+    if fl is not None and prev_meta and fl.get("prev") is None and kind == "incremental" and \
+            all(r["date"] in layers for r in entries) and not refused:       # the survey is new, the earlier harvest is needed
+        got = {r["date"]: with_outside(calc(r, layers[r["date"]][0]), True) for r in entries}
+        fl["prev"] = replay({}, entries, got)
+        prev_meta["fields"] = dict(fmeta, first_date=entries[0]["date"])
+        pc.fixed("the previous workbook has no field data",
+                 f"the fields were counted from the first report on, from {pc.plural(len(entries), 'earlier report layer')}")
+    if fl is not None and kind == "cumulative" and fl.get("prev"):
+        count_fields_again(fl, prev_meta, entries, layers, refused, calc, unit)
     if fl is not None:
         fs = field_history(fl, fmeta, rep, prev_meta, reports, date, kind, labels, levels, unit, warns, notes)
         fs["tab"].shown_dec = decimals
@@ -5119,29 +7606,109 @@ def _run(boundary, levels, report, date, out, previous, area_crs, unit, class_fi
     if tab.outside:
         n = (f"{pc.area_text(outside_now, unit)} {unit.text} of crop lie outside every boundary polygon in this "
              f"report; they are in the row '{OUTSIDE}'.")
+        share = outside_now / sum(sum(v.get(date, {}).values()) for v in values.values())
+        if share > OUTSIDE_WARN:
+            warn(warns, f"{100 * share:.1f} % of the crop ({area(outside_now)}) lies outside the boundary. Is it the right "
+                        f"file? The crop is in the row '{OUTSIDE}'.")
         print(f"NOTE: {n}")
         notes.append(n)
 
-    # ---- negative periods
-    neg = []
-    for k in tab.keys:
-        nums = tab.numbers(k)
-        for i, d in enumerate(tab.dates):
-            if round(nums["period"][i], decimals) < 0:
-                neg.append((k, d, nums["period"][i]))
-    if neg:
-        items = [f"{key_name(k, levels)} on {dmy(d)}: {pc.area_text(v, unit)}" for k, d, v in neg[:10]]
-        warn(warns, f"the harvested area went DOWN (negative harvest in the period) in {pc.plural(len(neg), 'case')}: "
-                    + "; ".join(items) + (f" and {len(neg) - 10} more" if len(neg) > 10 else "")
-                    + ". The values are written as they are and highlighted.")
+    # ---- the harvest against the reports before
+    other_season = bool(prev_meta) and days_between(pd_, date) > SEASON_GAP_DAYS          # (a surely wrong season stopped before)
+    if other_season and not prev_meta.get("two_ways"):                  # (else the WARNING about the date says it)
+        back = max(sum(rep["back"].values()), sum(max(0.0, h - with_outside(rep).get(k, {}).get(HARVEST, 0.0))
+                                                  for k, h in prev_harv.items())) if kind == "cumulative" else 0.0
+        warn(warns, f"the previous workbook may be of another season: its last report ({dmy(pd_)}) is {days_between(pd_, date)} days "
+                    f"older than this one"
+                    + (f", and {area(back)} of the {area(prev_h)} harvested then are not harvested now" if back > TOTAL_TOL_ABS else "")
+                    + ". If this is the first report of a new season, the harvested areas of this workbook are wrong: run again "
+                      "without the previous workbook.")
+    left = fs["gone"] if fs is not None else ()              # (their WARNING says what they do to the totals)
+    tables = [("Stats", tab)] + ([(FIELD_SHEET, fs["tab"])] if fs is not None else [])
+    kept = {sheet: t.kept(decimals) for sheet, t in tables}
+    for sheet, t in tables:
+        less = sorted((x for x in kept[sheet] if x[1] == date and not (t is not tab and x[0] in left)),
+                      key=lambda x: x[2] - x[3])
+        if less:
+            warn(warns, f"{pc.plural(len(less), 'row')} of the sheet '{sheet}' {'has' if len(less) == 1 else 'have'} "
+                        f"{area(sum(x[3] - x[2] for x in less))} less harvest than before. Harvested stays harvested: the "
+                        f"earlier harvest is kept and the period shows 0: "
+                        + "; ".join(f"{key_name(k, levels)} {area(top - now_)}" for k, _, now_, top in less[:10])
+                        + (f" and {len(less) - 10} more" if len(less) > 10 else "") + ".")
+        over = [(k, x["harvested"], x["total"]) for k in t.keys if t is tab or k not in left for x in [t.numbers(k)]
+                if x["harvested"] - x["total"] > max(TOTAL_TOL_ABS, 10 ** -max(decimals, default_decimals(unit)))]
+        if over:
+            over.sort(key=lambda x: x[2] - x[1])
+            warn(warns, f"{pc.plural(len(over), 'row')} of the sheet '{sheet}' {'has' if len(over) == 1 else 'have'} more "
+                        f"harvest than crop: " + "; ".join(f"{key_name(k, levels)} harvested {area(h)}, crop {area(c)}"
+                                                           for k, h, c in over[:10])
+                        + (f" and {len(over) - 10} more" if len(over) > 10 else "")
+                        + f". The crop of an earlier report is missing in this one. In the totals, harvested + remaining "
+                          f"is {area(sum(h - c for _, h, c in over))} more than the crop because of it.")
+    if fs is not None:
+        a, b = tab.kept_sum(), fs["tab"].kept_sum()
+        gaps = [(d, b[d] - a[d]) for d in fs["tab"].dates if d in a
+                and abs(b[d] - a[d]) > max(TOTAL_TOL_ABS, 1e-6 * sum(tab.at(k, d) for k in tab.keys))]
+        fs["gap"] = max((abs(v) for _, v in gaps), default=0.0)
+        if gaps and not 0 < gaps[-1][1] <= fs["gone_harvest"] + eps:
+            d, v = gaps[-1]
+            warn(warns, f"the sheet '{FIELD_SHEET}' shows {area(abs(v))} {'more' if v > 0 else 'less'} harvested on {dmy(d)} than the "
+                        f"sheet 'Stats'. Earlier harvest that a report shows as remaining is kept in each sheet row by row: "
+                        f"where new harvest in the same row is larger, it hides there"
+                        + ("." if other_season else ". Run Tool 2 again with the previous report, then both agree."))
+            pc.area_gap()
+    if prev_meta and kind == "cumulative" and (earlier is None or older or earlier.geoms() is None):
+        n = (f"the layer of the report of {dmy(pd_)} was not found any more, or another report was saved over it: land harvested "
+             f"there and remaining now is only seen where a whole row has less harvest than before"
+             + (f", or where the report of {dmy(older['date'])} has it as harvested already." if older else "."))
+        print(f"NOTE: {n}")
+        notes.append(n)
+    if prev_meta and kind == "cumulative" and rep["back"] and not other_season:
+        back, before = sum(rep["back"].values()), sum(prev_harv.values())
+        if back > max(TOTAL_TOL_ABS, 1e-5 * before):
+            rows = sorted(rep["back"].items(), key=lambda x: -x[1])
+            warn(warns, f"{area(back)} harvested before {'are' if back != 1 else 'is'} not harvested in this report, in "
+                        f"{pc.plural(len(rows), 'row')}: " + "; ".join(f"{key_name(k, levels)} {area(v)}" for k, v in rows[:10])
+                        + (f" and {len(rows) - 10} more" if len(rows) > 10 else "")
+                        + ". Run Tool 2 again with the previous report, then this tool.")
+    if doubt and kind == "cumulative" and not other_season and sum(doubt["back"].values()) > max(TOTAL_TOL_ABS, 1e-5 * sum(prev_harv.values())):
+        rows = sorted(doubt["back"].items(), key=lambda x: -x[1])
+        # (the WARNING about the file is said: this line only tells what rests on it)
+        n = (f"{area(sum(doubt['back'].values()))} that {doubt['file']} shows as harvested still stand in this "
+             f"report, in {pc.plural(len(rows), 'row')}: " + "; ".join(f"{key_name(k, levels)} {area(v)}" for k, v in rows[:10])
+             + (f" and {len(rows) - 10} more" if len(rows) > 10 else "")
+             + f". It is not certain that this file is still the report of {dmy(pd_)}, so this may be no harvest that went back. Check it.")
+        print(f"NOTE: {n}")
+        notes.append(n)
+    if prev_meta and not repeated and round(tab.totals()["period"][-1], max(decimals, default_decimals(unit))) == 0:
+        n = f"nothing was harvested since {dmy(pd_)}."
+        print(f"NOTE: {n}")
+        notes.append(n)
+    for p, m in find_workbooks(unique_folders(report, out), ([out] if language != BOTH else list(
+            language_paths(out)[1].values())) + ([previous] if previous else [])):
+        end = last_report(m)
+        if end["date"] != date or same_file(end.get("file"), reports[-1]["file"]):
+            continue
+        ours = {c: sum(v.get(date, {}).get(c, 0.0) for v in values.values()) for c in set(codes) | set(m["class_totals"])}
+        f_ = pc.get_unit(m["unit"]).m2 / unit.m2
+        gap = max(abs(a - m["class_totals"].get(c, 0.0) * f_) for c, a in ours.items())
+        if gap > max(TOTAL_TOL_ABS, CHECK_TOL_REL * sum(ours.values())):
+            warn(warns, f"{p.name} in the same folder is of the same date but was made from another file "
+                        f"({(end.get('file') or {}).get('name', '?')}; {area(gap)} apart in one class). Make both workbooks from one file, best in one "
+                        f"run with --boundary and --fields.")
+            pc.area_gap()
 
     # ---- write
     pc.tick("writing the workbook" if language != BOTH else "writing the two workbooks (English and Thai)")
     meta = {"tool": TOOL, "format_version": FORMAT_VERSION, "unit": unit.key, "crs": crs_text(area_crs),
-            "levels": levels, "boundary": file_sig(boundary), "reports": reports,
+            "levels": levels, "reports": reports,
+            "boundary": dict(file_sig(boundary), path=str(pc.original(boundary)), layer=layer_name(boundary)),
             "labels": [{"code": c, "date": d, "text": t} for (c, d), t in sorted(labels.items())],
             "code_map": code_map, "empty_units": empty_units, "written": time.strftime("%Y-%m-%d %H:%M:%S"),
-            "language": language, "decimals": decimals}
+            "language": language, "decimals": decimals,
+            "unit_areas": [[list(k), round(v, 2)] for k, v in rep["land"].items()],
+            "unit_centres": [[round(x) for x in rep["centres"][k]] for k in rep["land"]]}         # (in the order of unit_areas)
+    check_rows(sum(len(c) for v in values.values() for c in v.values()) + 500, "numbers of the history")
     if sources:
         meta["boundary_sources"] = sources              # the files the joined boundary was made from
     if cut or (prev_meta or {}).get("cut_levels"):
@@ -5203,14 +7770,201 @@ def _run(boundary, levels, report, date, out, previous, area_crs, unit, class_fi
         if cross:
             warn(warns, f"the sheet '{FIELD_SHEET}' and the sheet 'Stats' do not give the same totals on "
                         + ", ".join(f"{dmy(d)} (class {', '.join(c)})" for d, c in cross) + ". Please report this.")
+            pc.area_gap(failed=True)
         if neg_out:
             warn(warns, f"the crop outside every field came out below zero (class {', '.join(neg_out)}): polygons of "
                         f"the field survey overlap and the crop there is counted twice. Clean the field survey.")
         res["fields"] = dict(ff, expected=f_expected, carried=fs["carried"], name=fs["name"], id_col=fs["id_col"],
                              columns=fs["columns"], first_date=fs["first_date"], too_much=fs["too_much"],
-                             cross_ok=not cross, survey_total=survey_total, check_ok=ok_f)
+                             cross_ok=not cross, gap=fs.get("gap", 0.0), survey_total=survey_total, check_ok=ok_f)
+    res["kept_rows"] = {sheet: len({k for k, *_ in rows}) for sheet, rows in kept.items()}
+    res["total_changed"] = total_changed
+    res["own_areas"] = [
+        "" if sources else pc.own_area_note("boundary", pc.own_area(boundary), (sum(rep["land"].values()) + rep["overlap"] * unit.m2), unit),
+        pc.own_area_note("field survey", fl["own_area"], float(sum(fl["survey"])) + fl["overlap"], unit) if fl is not None else ""]
     print_result(tab, res, unit, area_crs, written, previous, levels, time.time() - t0, rep)
+    print(kept_line(res["kept_rows"]))
     return res
+
+
+def eps_of(unit):
+    return 0.5 * 10 ** -unit.decimals
+
+
+def report_file(path, fingerprint=None):
+    """What is stored about a report layer: name, size, time, place and fingerprint."""
+    layer = layer_name(path)
+    return dict(file_sig(path), path=str(pc.original(path)), hash=fingerprint or content_hash(path),
+                **({"layer": layer} if layer else {}))
+
+
+def same_areas(values, before, rep, unit):
+    """True when a report has the areas of the last one in every row and class (within 0.1 m2: a workbook of an earlier version
+    of this tool can have the edge of a unit a hair elsewhere)."""
+    a = {k: {c: x for c, x in v.get(before, {}).items() if x} for k, v in values.items()}
+    a, b = {k: v for k, v in a.items() if v}, with_outside(rep)
+    b = {k: {c: x for c, x in v.items() if x} for k, v in b.items()}
+    return a.keys() == b.keys() and all(a[k].keys() == b[k].keys() and all(
+        abs(a[k][c] - b[k][c]) <= 1e-9 * abs(a[k][c]) + 0.1 / unit.m2 for c in a[k]) for k in a)
+
+
+def count_again(entries, calc, layers, eps):
+    """The history of the earlier reports counted from their layers, oldest first: (values, {date: areas of the
+    report}). The kind of each (cumulative / incremental) is told as for a new report and kept in its entry."""
+    values, got = {}, {}
+    for i, r in enumerate(entries):
+        x = got[r["date"]] = calc(r, layers[r["date"]][0])
+        own, r["kind"] = with_outside(x), "first"
+        if i:
+            last = entries[i - 1]["date"]
+            r["kind"], sure, _ = detect_kind({k: sum(v.values()) for k, v in own.items()},
+                                             {k: sum(v.get(last, {}).values()) for k, v in values.items()},
+                                             {k: v.get(last, {}).get(HARVEST, 0.0) for k, v in values.items()}, eps)
+            if not sure:
+                raise UserError(f"the previous workbook has no history that can be read, and the earlier report layers do "
+                                f"not fit each other ({layers[r['date']][0].name}: cannot tell whether it is cumulative or "
+                                f"incremental). Give the workbook this tool wrote for the previous report.")
+            if r["kind"] == "incremental":
+                add_before(own, values, last)
+        for k, v in own.items():
+            values.setdefault(k, {})[r["date"]] = v
+    return values, got
+
+
+def match_ids(history, ids):
+    """The per-field history under the ids as they are written now (id_match_key), in place; None stays None."""
+    if history:
+        now_ids = {id_match_key(k): k for k in ids}
+        moved = {}
+        for k in list(history):
+            new_k = now_ids.get(id_match_key(k))
+            if new_k is not None and new_k != k:
+                moved[new_k] = history.pop(k)
+        for k, v in moved.items():
+            history.setdefault(k, {}).update(v)
+    return history
+
+
+def unsure_why(now, prev_tot, prev_harv, prev_values, before, area):
+    """The likely cause when a report is neither cumulative nor incremental: the rows that fit neither, and an area
+    that is short by as much as the cloud of the last report."""
+    odd = []
+    for k, t in prev_tot.items():
+        n, h = now.get(k, 0.0), prev_harv.get(k, 0.0)
+        tol = max(KIND_TOL * t, TOTAL_TOL_ABS)
+        if h > tol and abs(n - t) > tol and abs(n - (t - h)) > tol:
+            odd.append((k, min(abs(n - t), abs(n - (t - h)))))
+    odd.sort(key=lambda x: -x[1])
+    text = ""
+    if odd:
+        text = (f": {pc.plural(len(odd), 'row')} {'fits' if len(odd) == 1 else 'fit'} neither (" +
+                "; ".join(f"{key_name(k, None)} {area(v)} off" for k, v in odd[:5]) + ")")
+    new = [k for k in now if k not in prev_tot]
+    if new:
+        text += f"; {pc.plural(len(new), 'row')} {'is' if len(new) == 1 else 'are'} not in the previous workbook ({names_text(new, None, 5)})"
+    return text + cloud_hint(prev_values, before, sum(prev_tot.values()) - sum(prev_harv.values()) - sum(now.values()), area)
+
+
+def cloud_hint(prev_values, before, short, area):
+    """The cause when a report is short by as much as the cloud of the last report, else ''."""
+    cloud = sum(x for v in prev_values.values() for c, x in v.get(before, {}).items() if c in (CLOUD, "282"))
+    if cloud <= 0 or abs(short - cloud) > max(0.01 * cloud, TOTAL_TOL_ABS):
+        return ""
+    return (f"; the report is {area(short)} short of what was remaining, as much as the cloud of the last report: the land "
+            f"under that cloud is missing in the L1 of Tool 2")
+
+
+def say_report_faults(rep, unit, warns, notes):
+    """The FIXED, WARNING and NOTE lines about the polygons and classes of the report."""
+    area = lambda v: f"{pc.area_text(v, unit)} {unit.text}"          # noqa: E731
+    if rep["words"]:
+        pc.fixed("the report has its classes as words",
+                 ", ".join(f"{t} = {c} ({area(v)})" for t, (c, v) in sorted(rep["words"].items())))
+    if rep["dup_same"] > 0:
+        pc.fixed(f"the report holds exact copies of polygons with the same class ({area(rep['dup_same'])})",
+                 "each is counted once")
+    o = rep["over"]
+    if o["pairs"]:
+        how = []
+        if o["same"] > 0:
+            how.append(f"{area(o['same'])} of one class")
+        if o["other"] > 0:
+            how.append(f"{area(o['other'])} of two classes, counted as remaining cane (81) before harvested (82)"
+                       + (f", but {area(o['kept'])} harvested in the report before stay 82" if o["kept"] > 0 else ""))
+        pc.fixed(f"polygons of the report overlap each other ({pc.plural(o['pairs'], 'pair')}, {area(o['double'])})",
+                 "counted once: " + "; ".join(how))
+    if rep["too_much"] > 0.5 * 10 ** -unit.decimals and rep["parts"] > 1:
+        warn(warns, f"some boundary units hold more crop than land ({area(rep['too_much'])} too much): polygons of the "
+                    f"report overlap each other and are counted twice. Dissolve or clean the report.")
+    if rep["empty"][0]:
+        warn(warns, f"{pc.plural(rep['empty'][0], 'polygon')} / {area(rep['empty'][1])} of the report "
+                    f"{'has' if rep['empty'][0] == 1 else 'have'} no class. They are counted as remaining cane.")
+    if rep["stale"]:
+        n = (f"the area column '{rep['area_column']}' of {pc.plural(rep['stale'], 'polygon')} does not fit the shape (by more than "
+             f"1 %, rounding is far less); the shape is used.")
+        print(f"NOTE: {n}")
+        notes.append(n)
+    cs = rep["codes"]
+    others = [c for c in cs if c not in (REMAIN, HARVEST)]
+    if HARVEST not in cs and others:
+        warn(warns, f"the report holds no class 82 (harvested); its classes are {', '.join(cs)}. Every class "
+                    f"other than 82 is counted as remaining, so harvested = 0. If another class means "
+                    f"harvested, run again and name it (question mode asks; flags: --harvested-code).")
+    elif HARVEST not in cs:
+        warn(warns, "the report has no harvested land (82), only remaining cane (81). Is it the final layer of Tool 2?")
+    elif cs == [HARVEST]:
+        warn(warns, "the report has no remaining cane (81), only harvested land (82). Is it the final layer of Tool 2?")
+
+
+PLACEHOLDER_NAMES = {"none", "no name", "noname", "unnamed", "unknown", "undefined", "null", "nan", "na", "n/a", "-", "--",
+                     "?", "not available", "no data", "ไม่มีชื่อ", "ไม่ทราบ"}
+
+
+def units_with_faults(rep, levels, unit, warns, notes):
+    """The lines about the boundary: units that overlap (named) and a unit that only stands for 'no name'."""
+    area = lambda v: f"{pc.area_text(v, unit)} {unit.text}"          # noqa: E731
+    if rep["overlap"] > 0:
+        pairs = sorted(rep["unit_overlaps"], key=lambda x: -x[2])
+        text = "; ".join(f"{key_name(a, levels)} and {key_name(b, levels)} {area(v)}" if a != b else
+                         f"two polygons of {key_name(a, levels)} {area(v)}" for a, b, v in pairs[:5])
+        text = (f"boundary polygons overlap each other ({area(rep['overlap'])} in all: {text}"
+                + (f" and {len(pairs) - 5} more" if len(pairs) > 5 else "") + ")")
+        done = "crop there is counted once, for the polygon that comes first in the boundary file"
+        if round(rep["overlap"], unit.decimals) > 0:
+            pc.fixed(text, done)
+        else:                                             # (only a hairline along an edge)
+            print(f"NOTE: {text}; {done}.")
+        notes.append(f"{text}; {done}.")
+    for n in range(1, len(levels) + 1):
+        by = {}
+        for k, v in rep["land"].items():
+            by[k[n - 1]] = by.get(k[n - 1], 0.0) + v
+        whole = sum(by.values())
+        for name, v in sorted(by.items(), key=lambda x: -x[1]):
+            holder = " ".join(str(name).casefold().split()) in PLACEHOLDER_NAMES if name is not None else False
+            if whole and (holder or (len(by) > PLACEHOLDER_UNITS and v > PLACEHOLDER_SHARE * whole)):
+                warn(warns, f"the unit '{shown(name)}' (level {levels[n - 1]['title']}) holds {100 * v / whole:.0f} % of the "
+                            f"boundary. It looks like land without a real name; give it one in the boundary layer.")
+
+
+def result_problems(res):
+    """(the reasons why the workbook must not be used, exit code) of a finished run: 3 = a check of the areas failed.
+    A changed crop total (res['total_changed']) is only a WARNING."""
+    why = []
+    if not res["check_ok"]:
+        why.append("the table total differs from the report total")
+    if not (res.get("fields") or {}).get("check_ok", True):
+        why.append("the Field data check failed")
+    return why, 3 if why else 0
+
+
+def kept_line(rows):
+    """One line near the end of a run: rows = {sheet: rows where the earlier harvest was kept in any report}."""
+    n = sum(rows.values())
+    if n == 0:
+        return "Negative harvest: none"
+    return (f"Negative harvest: none shown; {pc.plural(n, 'row')} with less harvest than before keep the earlier harvest - "
+            + ", ".join(f"{k} on the sheet '{sheet}'" for sheet, k in rows.items() if k))
 
 
 # ---------------------------------------------------------------- writing one workbook or the pair
@@ -5307,20 +8061,44 @@ def id_match_key(key):
     return None if v is None else code_text(v).casefold()
 
 
+def harvest_of_gone(history, ids):
+    """The harvest stored for field ids that the survey does not hold any more: {id: area}."""
+    ids = set(ids)
+    return {k: max((x.get(HARVEST, 0.0) for x in v.values()), default=0.0) for k, v in history.items()
+            if k != OUTSIDE_KEY and k not in ids}
+
+
+def count_fields_again(fl, prev_meta, entries, layers, refused, calc, unit):
+    """A field id that is gone (renamed, or taken out of the survey) keeps its earlier harvest, but a cumulative report holds
+    that land again, under the new id or outside the survey: the totals of the sheet would count it twice. When the layers
+    of the earlier reports are there and give the stored totals, the history of the fields is counted again from them with
+    the survey as it is now (FIXED); else field_history says by how much the totals can be off."""
+    held = sum(harvest_of_gone(match_ids(fl["prev"], fl["ids"]), fl["ids"]).values())
+    first = (prev_meta.get("fields") or {}).get("first_date") or entries[0]["date"]
+    since = [r for r in entries if r["date"] >= first]
+    if held <= eps_of(unit) or not since or refused or any(r["date"] not in layers for r in since):
+        return
+    try:
+        new = replay({}, since, {r["date"]: with_outside(calc(r, layers[r["date"]][0]), True) for r in since})
+    except UserError:
+        return
+    at = lambda table: {(r["date"],): by_class({k: v.get(r["date"], {}) for k, v in table.items()}) for r in since}   # noqa: E731
+    if differs(at(fl["prev"]), at(new), unit):
+        return
+    gone = harvest_of_gone(fl["prev"], fl["ids"])
+    fl["prev"] = {**new, **{k: {} for k in gone}}
+    fl["recounted"] = True
+    pc.fixed(f"{pc.plural(sum(1 for v in gone.values() if v > 0), 'field id')} with {pc.area_text(held, unit)} {unit.text} harvested before "
+             f"{'is' if sum(1 for v in gone.values() if v > 0) == 1 else 'are'} not in the field survey any more, and this report holds "
+             f"that land again", f"the fields were counted again from {pc.plural(len(since), 'earlier report layer')} with the "
+             f"survey as it is now, so no harvest is counted twice")
+
+
 def field_history(fl, fmeta, rep, prev_meta, reports, date, kind, labels, levels, unit, warns, notes):
     """The per-field history with this report added (the same rules as for the units of the table: an incremental
     report adds the harvest of the earlier reports of every field) and everything the sheet 'Field data' needs."""
     fprev = fl.get("prev")
-    if fprev:
-        # the history is kept under the id as it is written now (id_match_key)
-        now_ids = {id_match_key(k): k for k in fl["ids"]}
-        moved = {}
-        for k in list(fprev):
-            new_k = now_ids.get(id_match_key(k))
-            if new_k is not None and new_k != k:
-                moved[new_k] = fprev.pop(k)
-        for k, v in moved.items():
-            fprev.setdefault(k, {}).update(v)
+    match_ids(fprev, fl["ids"])
     pd_ = max(r["date"] for r in reports if r["date"] != date) if prev_meta else None
     now = {k: dict(v) for k, v in rep["fvalues"].items()}
     if rep["foutside"]:
@@ -5328,12 +8106,7 @@ def field_history(fl, fmeta, rep, prev_meta, reports, date, kind, labels, levels
     crop_now = {k: sum(v.values()) for k, v in now.items()}
     carried = 0.0
     if fprev is not None and kind == "incremental":
-        for k, v in fprev.items():
-            before = v.get(pd_, {}).get(HARVEST, 0.0)
-            if before:
-                row = now.setdefault(k, {})
-                row[HARVEST] = row.get(HARVEST, 0.0) + before
-                carried += before
+        carried = add_before(now, fprev, pd_)
     values = {k: dict(v) for k, v in (fprev or {}).items()}
     for k, v in now.items():
         values.setdefault(k, {})[date] = v
@@ -5355,12 +8128,20 @@ def field_history(fl, fmeta, rep, prev_meta, reports, date, kind, labels, levels
     ids = fl["ids"]
     idset = set(ids)
     gone = [k for k in values if k != OUTSIDE_KEY and k not in idset]
+    held = sum(harvest_of_gone(values, ids).values()) if gone and kind == "cumulative" else 0.0
+    held = held if held > eps_of(unit) else 0.0
+    area = f"{pc.area_text(held, unit)} {unit.text}"
+    kept = ("with zeros: their land is counted in the rows that hold it now" if fl.get("recounted") else
+            "the earlier report columns as they were, nothing in this report")
     if gone:
         warn(warns, f"{pc.plural(len(gone), 'field id')} of the previous workbook {'is' if len(gone) == 1 else 'are'} "
                     f"not in the field survey layer any more; {'its row is' if len(gone) == 1 else 'their rows are'} "
-                    f"kept (the earlier report columns as they were, nothing in this report) with the status "
+                    f"kept ({kept}) with the status "
                     f"'{ST_GONE}' and no dates: " + ", ".join(id_shown(k) for k in sorted(
-                        gone, key=row_sort_key)[:10]) + (f" and {len(gone) - 10} more" if len(gone) > 10 else ""))
+                        gone, key=row_sort_key)[:10]) + (f" and {len(gone) - 10} more" if len(gone) > 10 else "")
+             + (f". Their earlier harvest ({area}) is counted twice where this report holds the same land under another id or "
+                f"outside the survey: the harvested total of the sheet '{FIELD_SHEET}' can be up to {area} too high; the sheet "
+                f"'Stats' is right" if held else ""))
     freports = [r for r in reports if r["date"] >= first_date]
     ftab = Table3(values, freports, [{"field": c, "title": c} for c in fl["id_cols"]], labels, unit, ids,
                   keep_empty=True)
@@ -5377,7 +8158,7 @@ def field_history(fl, fmeta, rep, prev_meta, reports, date, kind, labels, levels
     if fl.get("want_levels"):
         units = {k: u for k, u in zip(ids, fl["units"])}
     return {"tab": ftab, "values": values, "id_col": fl["id_col"], "id_cols": fl["id_cols"],
-            "columns": fl["columns"], "gone": set(gone),
+            "columns": fl["columns"], "gone": set(gone), "gone_harvest": held,
             "attrs": dict(zip(ids, fl["attrs"])), "survey": survey, "units": units,
             "level_titles": [lv["title"] for lv in levels] if fl.get("want_levels") else None,
             "name": fl["name"], "late_start": late, "first_date": first_date, "carried": carried,
@@ -5394,6 +8175,30 @@ def names_text(keys, levels, limit=10):
     keys = sorted(keys, key=lambda k: (k == OUTSIDE_KEY, row_sort_key(k) if k != OUTSIDE_KEY else ()))
     t = ", ".join(key_name(k, levels) for k in keys[:limit])
     return t + (f" and {len(keys) - limit} more" if len(keys) > limit else "")
+
+
+def stats_area_notes(tab, res, unit, area_crs, rep):
+    """The area notes of the workbook: the report with all decimals, the total of the sheet 'Stats' as it is shown, the shown
+    rows added by hand, and what else was measured. The workbook itself says nothing of it."""
+    dec = _decimals_of(tab)
+    show = lambda v: f"{v + 0.0:,.{dec}f}"          # noqa: E731
+    exact, rows = res["table_total"], [pc.excel_round(tab.numbers(k)["total"], dec) for k in tab.keys]
+    by_hand, bound = sum(rows), len(rows) * 0.5 * 10 ** -dec
+    change = lambda v: ("+" if round(v, max(3, dec)) > 0 else "") + f"{round(v, max(3, dec)) + 0.0:,.{max(3, dec)}f}"          # noqa: E731
+    lines = [f"The sheet 'Stats' shows the total {show(pc.excel_round(exact, dec))} with {pc.plural(dec, 'decimal')}"
+             + (" (with the harvest before this report)" if res.get("carried") else "") + ". Adding the "
+             f"{'only shown row' if len(rows) == 1 else f'{len(rows):,} shown rows'} by hand gives {show(by_hand)}: rounding changes the total by {change(by_hand - exact)} "
+             f"(never more than {change(bound).lstrip('+')})."]
+    late = [pc.own_area_note("report", rep.get("own_area"), rep.get("one_by_one_m2"), unit), *res.get("own_areas", ())]
+    if round(res["outside"], unit.decimals) > 0:
+        late.append(f"{pc.area_text(res['outside'], unit)} {unit.text} of crop lie outside every boundary unit: in the total, but in no unit.")
+    ell, flat = rep.get("ellipsoid") or (None, None)
+    title, notes = pc.area_notes(unit, res["file_total"], area_crs, None, ell, flat, late, "Report layer, total", excel=False)
+    return title, notes[:1] + [r for x in lines for r in pc.wrap_rows(x)] + notes[1:]
+
+
+def _decimals_of(tab):
+    return AREA_DECIMALS if tab.shown_dec is None else tab.shown_dec
 
 
 def print_result(tab, res, unit, area_crs, written, previous, levels, seconds, rep):
@@ -5421,11 +8226,14 @@ def print_result(tab, res, unit, area_crs, written, previous, levels, seconds, r
                   ("  = whole crop", a(expected))]
     check += [("  Table total (all rows)", a(res["table_total"])),
              ("  Difference", a(diff), f"({abs(pct):.4f} %)  {'OK' if res['check_ok'] else 'CHECK'}")]
+    check += pc.exact_rows(diff, res["check_ok"], unit)
     if res.get("prev_total") is not None:
         ch = expected - res["prev_total"]
         big = abs(ch) > max(KIND_TOL * res["prev_total"], 10 ** -unit.decimals)
         check.append(("  Whole crop in the report before", a(res["prev_total"]),
                       f"(change {'+' if ch >= 0 else ''}{a(ch)})  {'CHECK' if big else 'OK'}"))
+        if big or round(ch, unit.decimals):
+            pc.area_gap(failed=big)
     if len(tab.dates) > 1:
         check.extend(pc.wrap_rows(
             "Report kind: incremental (covers only the cane remaining in the report before)." if res.get("kind") == "incremental"
@@ -5434,8 +8242,7 @@ def print_result(tab, res, unit, area_crs, written, previous, levels, seconds, r
         check.extend(pc.wrap_rows(f"Crop outside the boundary: {a(res['outside'])} {unit.text}"
                                   + (f" (row '{OUTSIDE}')." if tab.outside else " (too small for a row).")))
     if not res["check_ok"]:
-        check.extend(pc.wrap_rows(f"WARNING: the table total differs from the report total by {pct:.4f} % "
-                                  f"(more than 0.01 %)."))
+        check.extend(pc.warn_in_block(f"the table total differs from the report total by {pct:.4f} % (more than 0.01 %)."))
     rows = [("  Rows written (combinations of the levels)", f"{len(tab.keys) - (1 if tab.outside else 0):,}"),
             (("  Left out: units without crop", f"{len(tab.left_out):,}") if tab.left_out else
              ("  of which without crop in any report (zeros)", f"{len(tab.no_crop):,}"))]
@@ -5452,7 +8259,9 @@ def print_result(tab, res, unit, area_crs, written, previous, levels, seconds, r
     settings = [(f"  Levels      : {lv_text}",),
                 (f"  Projection  : {pc.crs_label(area_crs)}",),
                 (f"  Unit        : {unit.text}",),
-                (f"  Reports     : {len(tab.dates)} ({', '.join(dmy(d) for d in tab.dates)})",)]
+                (f"  Report date : {month_text(tab.dates[-1])}",),
+                (f"  Reports     : {len(tab.dates)} ({', '.join(dmy(d) for d in tab.dates)})",)] \
+        + pc.fixed_row(pc.take_fixed())
     if len(res.get("files") or {}) > 1:
         files = [(f"  Workbook : {res['files'][k]} ({LANGUAGES[k]})",) for k in ("en", "th")]
     else:
@@ -5478,12 +8287,17 @@ def print_result(tab, res, unit, area_crs, written, previous, levels, seconds, r
             fcheck += [("  + harvested before this report (carried over)", a(fd["carried"])),
                        ("  = whole crop", a(fexp))]
         fcheck.append(("  Difference", a(fdiff), f"({abs(fpct):.4f} %)"))
-        fcheck.append(("  Same totals as 'Stats' on every report date", "", "OK" if fd["cross_ok"] else "CHECK"))
+        fcheck += pc.exact_rows(fdiff, fd["check_ok"], unit)
+        gap = fd.get("gap", 0.0)                             # (harvest kept from earlier reports, see the warning)
+        if gap or not fd["cross_ok"]:
+            pc.area_gap(failed=True)
+        fcheck.append(("  Same totals as 'Stats' on every report date", a(gap) if gap else "",
+                       "OK" if fd["cross_ok"] and not gap else "CHECK"))
         fcheck.append(("  Fields holding more crop than their own area", f"{fd['too_much']:,}",
                        "OK" if not fd["too_much"] else "CHECK"))
-        fcheck.append(("  Field data check", "", "OK" if fd["check_ok"] else "CHECK"))
+        fcheck.append(("  Field data check", "", "OK" if fd["check_ok"] and not gap else "CHECK"))
         if not fd["check_ok"]:
-            fcheck.extend(pc.wrap_rows("WARNING: the Field data check failed (see the warnings above)."))
+            fcheck.extend(pc.warn_in_block("the Field data check failed (see the warnings above)."))
         st = fd["status"]
         fcheck += [("  Fields (field ids of the survey)", f"{fd['fields']:,}"),
                    ("  of which without crop", f"{fd['no_crop']:,}")]
@@ -5494,7 +8308,7 @@ def print_result(tab, res, unit, area_crs, written, previous, levels, seconds, r
         settings.append((f"  Fields      : {fd['name']} (id column {fd['id_col']}, "
                          f"{pc.plural(len(fd['columns']), 'column')} carried)",))
     sections += [("Rows", rows), ("Warnings", warn_rows), ("Settings used", settings), ("Files", files),
-                 ("", [(f"Time     : {seconds:.1f} s",)])]
+                 stats_area_notes(tab, res, unit, area_crs, rep), ("", [(f"Time     : {seconds:.1f} s",)])]
     pc.print_result_block("RESULT", sections)
 
 
@@ -5632,7 +8446,12 @@ def ask_levels(fields, defaults):
     return levels
 
 
-def _prev_check(levels, boundary_fields):
+def _prev_check(levels, boundary_fields, recover=None, date=None, other_kind=None):
+    """Check of the answer 'previous workbook'. recover = recover_previous for a workbook without a history. When
+    that names another workbook, the answer is (None, its path): offered as the next default, not used. When it finds
+    the layers of the earlier reports, the answer is (path, {'lost': settings of the season}). A workbook that is surely of
+    another season than the report of `date` is refused. other_kind = recount_other_kind for a workbook with the rows of the other
+    kind."""
     def check(a):
         if a.strip() in ("0", "-"):
             return "", None
@@ -5640,7 +8459,27 @@ def _prev_check(levels, boundary_fields):
         try:
             meta, _, _ = read_previous(p)
         except UserError as e:
-            return None, str(e)[0].upper() + str(e)[1:]
+            try:
+                if not (recover and isinstance(e, NoHistory)):
+                    raise
+                again, season = recover(p, e)
+                print(f"   {str(e)[0].upper()}{str(e)[1:].split('. Give the ')[0].rstrip('.')}. Its history is counted again from the "
+                      f"layers of {', '.join(dmy(x['date']) for x in again)}.")
+                return (p, {"lost": season}), None
+            except UserError as e2:
+                if getattr(e2, "other", None):
+                    print("   " + str(e2)[0].upper() + str(e2)[1:])
+                    return (None, e2.other), None
+                return None, str(e2)[0].upper() + str(e2)[1:]
+        if date and season_break(meta, date) == "sure":
+            end = last_report(meta)["date"]
+            return None, (f"{p.name} is of another season: its last report is of {dmy(end)}, {days_between(end, date)} days before "
+                          f"this one. Give the workbook of the report before this one, or type 0 if this is the first report.")
+        got = other_kind(p, meta) if other_kind else None
+        if isinstance(got, tuple):
+            print(f"   That workbook holds only the history of other rows ({', '.join(x['field'] for x in meta['levels'])}). The history of the rows "
+                  f"of this run is counted again from the layers of {', '.join(dmy(x['date']) for x in got[0])}.")
+            return (p, {"lost": got[1]}), None
         return (p, meta), None
     return check
 
@@ -5764,7 +8603,9 @@ def ask_boundary(defaults, workers):
         paths = pc.ask_text("1) Boundary layer (.shp / .gpkg / .geojson; several files, one per level, or a folder "
                             "also work)", paths_text(defaults.get("boundary")), _boundary_check)
         single = len(paths) == 1 and paths[0].is_file()
-        layer = pc.ask_layer(paths[0], "boundary layer") if single else None
+        layer = None
+        if single:
+            paths[0], layer = pc.ask_own_layer(paths[0], "boundary")
         old = defaults.get("levels") or []
         given = old if old and all(lv.get("file") for lv in old) and \
             paths_text(paths) == paths_text(defaults.get("boundary")) else None
@@ -5901,7 +8742,7 @@ def interactive(defaults):
 
     report = pc.ask_text("3) Harvest report layer of this date (.shp / .gpkg / .geojson)", defaults.get("report"),
                          pc._file_check(exts, "report layer"))
-    r_layer = pc.ask_layer(report, "report layer")
+    report, r_layer = pc.ask_own_layer(report, "report")
     if plan is not None and any(x["path"].resolve() == Path(report).resolve() for x in plan["levels"]):
         print("   The report is one of the boundary files; it is left out of the boundary.")
         keep = [x for x in plan_levels(plan) if Path(x["file"]).resolve() != Path(report).resolve()]
@@ -5911,7 +8752,7 @@ def interactive(defaults):
     rnames = [str(n) for n in pc.vector_info(report).get("fields", [])]
     pred = [n for n in rnames if n.casefold() == "predicted"]
     if len(pred) == 1:
-        class_field = pred[0]
+        class_field = resolve_class_field(report)
         print(f"   Class field: {class_field}")
     else:
         if not rnames:
@@ -5928,9 +8769,9 @@ def interactive(defaults):
         cd = defaults.get("class_field")
         class_field = pc.ask_text("   Class field", str(rnames.index(cd) + 1) if cd in rnames else None, c_check)
 
-    found = dates_in_name(report)
+    found, where = report_dates(report)
     if len(found) > 1:
-        print(f"   The file name holds {len(found)} dates: {', '.join(d.isoformat() for d in found)}.")
+        print(f"   The {where} holds {len(found)} dates: {', '.join(d.isoformat() for d in found)}.")
     ddef = found[-1].isoformat() if found else None
     edit = bool(defaults.get("edit"))                     # a second round after 'e' at Start?: the answers given
     if edit and defaults.get("date"):
@@ -5939,19 +8780,39 @@ def interactive(defaults):
 
     last_out = defaults.get("out")
     prev_def = last_out if last_out and Path(last_out).is_file() and made_by_this_tool(last_out) else None
+    want = [lv["field"] for lv in levels] if plan is None else [x["level"] for x in plan["levels"]]
+    offered = False
+    if prev_def is None and not edit:                  # a workbook of this tool beside the report: offered
+        older = [(p, m) for p, m in find_workbooks(unique_folders(report), (), want) if last_report(m)["date"] < date]
+        if older:
+            gap = days_between(last_report(older[0][1])["date"], date)
+            if gap <= SEASON_GAP_DAYS:
+                prev_def, offered = str(older[0][0]), True
+            print(f"   Found next to the report: {older[0][0].name} (last report {dmy(last_report(older[0][1])['date'])})"
+                  + ("." if offered else f": {gap} days before this report, so taken as another season."))
     if edit:
         prev_def = defaults.get("previous")
-    q = ("5) Workbook of the previous report (type 0 if this is the first report)" if prev_def
-         else "5) Workbook of the previous report (Enter = this is the first report)")
-    previous, prev_meta = None, None
+    if last_out and not edit and not prev_def and not Path(last_out).exists():
+        print(f"   The workbook of the last run is not there any more: {last_out}. If this report goes on with that season, "
+              f"type this path all the same: the history can be counted again from the earlier report layers.")
+
+    def all_there(days):
+        print(f"   That workbook has no history that can be read. Earlier report layers found: {', '.join(map(dmy, days))}.")
+        return pc.ask_yes_no("   Are these ALL earlier reports of this season?", False)
+    recover = lambda p, e: recover_previous(p, e, want, report, class_field, date, Path(report), all_there)       # noqa: E731
+    other_kind = lambda p, m: None if swapped_twin(p, m, want, Path(report)) else recount_other_kind(          # noqa: E731
+        p, m, want, report, class_field, date, Path(report))
+    previous, prev_meta, season = None, None, None
     while True:
+        q = ("5) Workbook of the previous report (type 0 if this is the first report)" if prev_def
+             else "5) Workbook of the previous report (Enter = this is the first report)")
         if prev_def:
-            ans = pc.ask_text(q, prev_def, _prev_check(levels, fields))
+            ans = pc.ask_text(q, prev_def, _prev_check(levels, fields, recover, date, other_kind))
         else:
             raw = pc._input(f"{q}: ").strip()
             ans = "" if raw == "" else None
             if ans is None:
-                v, hint = _prev_check(levels, fields)(raw)
+                v, hint = _prev_check(levels, fields, recover, date, other_kind)(raw)
                 if hint:
                     print(f"   {hint}")
                     continue
@@ -5959,16 +8820,26 @@ def interactive(defaults):
         if ans == "":
             break
         previous, prev_meta = ans
+        if previous is None:                      # that file has no history; prev_meta = the workbook that is probably meant
+            prev_def, prev_meta = str(prev_meta), None
+            continue
+        if "lost" in prev_meta:                   # its history is counted again from the layers; its settings are defaults
+            season, prev_meta = prev_meta["lost"], None
+            defaults = dict(defaults, **{k: season[k] for k in ("unit", "language", "code_map") if season.get(k)})
+            if season.get("crs"):
+                defaults["utm"] = season["crs"]
+            break
         pf = [x["field"] for x in prev_meta["levels"]]
-        if plan is not None and pf != [x["level"] for x in plan["levels"]]:
+        if plan is not None and not same_levels(pf, want):
             print(f"   That workbook has the levels {', '.join(pf)}; the boundary files give "
-                  f"{', '.join(x['level'] for x in plan['levels'])}. The levels must stay the same for the whole "
-                  f"season.")
+                  f"{', '.join(x['level'] for x in plan['levels'])}. {swap_hint(pf, [x['level'] for x in plan['levels']])}"
+                  f"The levels must stay the same for the whole season.")
             previous, prev_meta = None, None
             continue
-        if plan is None and pf != [lv["field"] for lv in levels]:
+        if plan is None and not same_levels(pf, [lv["field"] for lv in levels]):
             print(f"   That workbook has the levels {', '.join(pf)}; you chose "
-                  f"{', '.join(lv['field'] for lv in levels)}. The levels must stay the same for the whole season.")
+                  f"{', '.join(lv['field'] for lv in levels)}. {swap_hint(pf, [lv['field'] for lv in levels])}"
+                  f"The levels must stay the same for the whole season.")
             names = [f[0] for f in fields]
             if all(f in names for f in pf) and pc.ask_yes_no("   Use its levels?", True):
                 levels = [dict(x) for x in prev_meta["levels"]]
@@ -5995,7 +8866,7 @@ def interactive(defaults):
     else:
         fset = ask_fields(defaults, prev_meta, edit)
 
-    code_map = ask_code_map(report, class_field, (prev_meta or {}).get("code_map"),
+    code_map = ask_code_map(report, class_field, (prev_meta or season or {}).get("code_map"),
                             defaults.get("code_map") if edit else None)
     class_names = ask_class_names(report, class_field, previous, defaults.get("class_names") if edit else None,
                                   code_map)
@@ -6029,9 +8900,8 @@ def interactive(defaults):
         utm = pc.ask_text("   Choose number, zone (e.g. 47N) or EPSG code" if opts else
                           "   Type a zone (e.g. 1S) or EPSG code", dflt, lambda a: pc.parse_crs_msg(a, north, opts))
         if fixed_crs is not None and utm != fixed_crs:
-            print(f"   The previous workbook used {pc.crs_label(fixed_crs)}. The projection must stay the same for "
-                  f"the whole season, because the history is not recomputed.")
-            continue
+            print(f"   The season uses {pc.crs_label(fixed_crs)}; it is kept.")
+            utm = fixed_crs
         is_utm, far = pc.area_crs_notes(utm, crs, bounds)
         if not is_utm:
             print(f"   {pc.NON_UTM_NOTE}")
@@ -6046,14 +8916,12 @@ def interactive(defaults):
     while True:
         unit = pc.ask_unit("  ", fixed_unit or defaults.get("unit"))
         if fixed_unit is not None and unit.key != fixed_unit.key:
-            print(f"   The previous workbook is in {fixed_unit.text}. The unit must stay the same for the whole "
-                  f"season, because the history is not recomputed.")
-            continue
+            print(f"   The previous workbook is in {fixed_unit.text}; its areas will be converted to {unit.text}.")
         break
     if edit and defaults.get("out_edit"):
         out = ask_out(Path(defaults["out_edit"]).parent, Path(defaults["out_edit"]).stem, previous)
     else:
-        out = ask_out(report.parent, report.stem + "_stats", previous)
+        out = ask_out(pc.original(report).parent, report.stem + "_stats", previous)
     language = ask_language("8)", defaults.get("language") if edit else
                             default_choice(defaults.get("language"), prev_meta))
     out = check_pair(out, language, previous, "7) Output folder")
@@ -6068,7 +8936,7 @@ def interactive(defaults):
             continue
         t = f" (column title '{lv['title']}')" if lv["title"] != lv["field"] else ""
         print(f"  level {i}     : {lv['field']}{t}")
-    print(f"  report      : {report}{rl}\n  class field : {class_field}\n  report date : {dmy(date)}")
+    print(f"  report      : {pc.original(report)}{rl}\n  class field : {class_field}\n  report date : {dmy(date)}")
     if code_map:
         print(f"  classes     : {code_map_text(code_map)}")
     for c, name in class_names.items():
@@ -6088,7 +8956,7 @@ def interactive(defaults):
         print("Cancelled.")
         return None
     if choice == "edit":
-        raise pc.EditAnswers(dict(edit=True, boundary=paths_text(boundary), report=str(report), levels=levels,
+        raise pc.EditAnswers(dict(edit=True, boundary=paths_text(boundary), report=str(pc.original(report)), levels=levels,
                                   utm=crs_text(utm), unit=unit.key, class_field=class_field, date=date,
                                   previous=str(previous) if previous else None, class_names=class_names,
                                   out_edit=str(out), code_map=code_map, language=language,
@@ -6097,7 +8965,8 @@ def interactive(defaults):
                                   field_id=fset["field_id"], field_columns=fset["field_columns"]))
     return dict(boundary=boundary, levels=levels, report=report, date=date, out=out, previous=previous, utm=utm,
                 unit=unit, class_field=class_field, allow_non_utm=allow, boundary_layer=b_layer, report_layer=r_layer,
-                class_names=class_names, code_map=code_map, language=language, **fset)
+                class_names=class_names, code_map=code_map, language=language,
+                first_report=offered and previous is None, earlier_complete=(season or {}).get("assumed") or False, **fset)
 
 
 def _fields_check(a):
@@ -6201,7 +9070,7 @@ def ask_fields(defaults, prev_meta, edit=False):
               f"{(pf.get('file') or {}).get('name', '?')}, but that file is not found any more at {pf.get('path')}.")
         path = pc.ask_text("   Field survey layer (its new place)", None, pc._file_check(pc.VECTOR_EXTS,
                                                                                          "field survey layer"))
-        layer = pc.ask_layer(path, "field survey layer")
+        path, layer = pc.ask_own_layer(path, "field survey")
         return {"fields": path, "fields_layer": layer, "field_id": pf["id"], "field_columns": None}
     dflt = defaults.get("fields") or None
     if dflt and not Path(dflt).is_file():
@@ -6221,7 +9090,7 @@ def ask_fields(defaults, prev_meta, edit=False):
         if ans == "":
             return none
         try:
-            layer = pc.ask_layer(ans, "field survey layer")
+            ans, layer = pc.ask_own_layer(ans, "field survey")
             same = edit and dflt and Path(dflt).resolve() == Path(ans).resolve()
             id_col, cols = ask_field_choice(ans, pc.layer_kw(ans).get("layer"),
                                             defaults.get("field_id") if same else None,
@@ -6251,7 +9120,7 @@ def ask_class_names(report, class_field, previous, given=None, code_map=None):
     print("   Such a class gets its own column and is counted as remaining crop. Give it a name, or press "
           "Enter to keep what is in [ ].")
     for c in others:
-        names[c] = pc.ask_text(f"   Name for class {c}", (given or {}).get(c) or code_label(c, known) or c,
+        names[c] = pc.ask_text(f"   Name for class {c}", (given or {}).get(c) or shown_name(c, known) or c,
                                class_name_check)
     return names
 
@@ -6305,7 +9174,7 @@ def next_report(last):
     come from that workbook. Returns the answers for run(), or None to go through all the questions."""
     try:
         prev = Path(last["out"])
-        boundary = Path(last["boundary"])
+        boundary = pc.open_input(Path(last["boundary"]), "boundary")
         if last.get("status") != "finished" or not prev.is_file() or not boundary.is_file() \
                 or not made_by_this_tool(prev):
             return None
@@ -6323,7 +9192,7 @@ def next_report(last):
     print("This folder already holds a season:")
     print(f"  workbook    : {prev}")
     print(f"  reports     : {len(dates)} ({', '.join(dmy(d) for d in dates[-6:])})")
-    print(f"  boundary    : {boundary}")
+    print(f"  boundary    : {pc.original(boundary)}")
     print(f"  levels      : {lv_text}")
     print(f"  projection  : {pc.crs_label(crs)}")
     print(f"  unit        : {unit.text}")
@@ -6347,7 +9216,8 @@ def next_report(last):
                   f"{pf.get('path')}.")
             path = pc.ask_text("   Field survey layer (its new place)", None,
                                pc._file_check(pc.VECTOR_EXTS, "field survey layer"))
-            fset = {"fields": path, "fields_layer": pc.ask_layer(path, "field survey layer")}
+            path, f_layer = pc.ask_own_layer(path, "field survey")
+            fset = {"fields": path, "fields_layer": f_layer}
     given = {}
     while True:
         while True:
@@ -6361,7 +9231,7 @@ def next_report(last):
                 given.pop("report", None)
                 continue
             break
-        r_layer = pc.ask_layer(report, "report layer")
+        report, r_layer = pc.ask_own_layer(report, "report")
         rnames = [str(n) for n in pc.vector_info(report).get("fields", [])]
         wanted = ([n for n in rnames if n == last.get("class_field")]
                   or [n for n in rnames if n.casefold() == "predicted"])
@@ -6370,7 +9240,7 @@ def next_report(last):
                   "are asked.\n")
             return None
         class_field = wanted[0]
-        found = dates_in_name(report)
+        found, _ = report_dates(report)
         ddef = given.get("date") or (found[-1].isoformat() if found else None)
 
         def d_check(a):
@@ -6387,11 +9257,11 @@ def next_report(last):
         if given.get("out"):
             out = ask_out(Path(given["out"]).parent, Path(given["out"]).stem, prev, label="3) Output folder")
         else:
-            out = ask_out(report.parent, report.stem + "_stats", prev, label="3) Output folder")
+            out = ask_out(pc.original(report).parent, report.stem + "_stats", prev, label="3) Output folder")
         language = ask_language("4)", given.get("language") or default_choice(last.get("language"), meta))
         out = check_pair(out, language, prev, "3) Output folder")
         print("\nYour answers:")
-        print(f"  report      : {report}\n  class field : {class_field}\n  report date : {dmy(date)}")
+        print(f"  report      : {pc.original(report)}\n  class field : {class_field}\n  report date : {dmy(date)}")
         for c, name in class_names.items():
             print(f"  class {c:<6}: " + (f"named '{name}'" if name != c else "keeps its code as the name"))
         print(f"  previous    : {prev}")
@@ -6405,7 +9275,7 @@ def next_report(last):
             return {}
         if choice == "start":
             break
-        given = dict(report=str(report), date=date, class_names=class_names, out=str(out), language=language)
+        given = dict(report=str(pc.original(report)), date=date, class_names=class_names, out=str(out), language=language)
         print(pc.EDIT_NOTE)
     return dict(boundary=boundary, levels=levels, report=report, date=date, out=out, previous=prev, utm=crs,
                 unit=unit, class_field=class_field, allow_non_utm=True, boundary_layer=last.get("boundary_layer"),
@@ -6452,10 +9322,6 @@ def _validate_cli(a, ap, b_paths):
             pc.choose_layer(p, getattr(a, name + "_layer"), name, f"--{name}-layer")
         except UserError as e:
             ap.error(f"--{name}: {e}")
-    if a.previous:
-        p = Path(pc.clean_path(a.previous))
-        if not p.is_file():
-            ap.error(f"--previous: file not found: {p}")
     if a.fields:
         p = Path(pc.clean_path(a.fields))
         if not p.is_file():
@@ -6472,7 +9338,15 @@ def split_list(text):
 
 
 def main(argv=None):
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    """The tool with flags or questions. Whatever goes wrong ends in one plain ERROR line and the RESULT line."""
+    try:
+        _main(argv)
+    except (KeyboardInterrupt, Exception) as e:
+        sys.exit(pc.stop_run(e))
+
+
+def _main(argv=None):
+    ap = pc.Parser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--boundary", nargs="+", help="boundary layer (.shp, .gpkg, .geojson or .json); or several files, "
                     "one per level (e.g. region.shp district.shp); or a folder holding them")
     ap.add_argument("--boundary-layer", default=None, help="layer of the boundary file when it has several")
@@ -6495,8 +9369,12 @@ def main(argv=None):
     ap.add_argument("--remaining-code", default=None, help="the class that means remaining cane when it is not 81")
     ap.add_argument("--class-names", default=None, help="names for class codes other than 81 and 82, used in the "
                     "column headers: 282=Cloud,232=Smoke (default: the code itself)")
-    ap.add_argument("--date", default=None, help="report date YYYY-MM-DD or DD-MM-YYYY (default: from the file name)")
+    ap.add_argument("--date", default=None, help="report date YYYY-MM-DD or DD-MM-YYYY (default: the date in the file "
+                    "name of the report; needed when that name holds no date)")
     ap.add_argument("--previous", default=None, help="workbook this tool wrote for the previous report")
+    ap.add_argument("--earlier-reports-complete", action="store_true", help="only when the --previous workbook is deleted or "
+                    "cannot be read, or when its sheets do not name the same reports: you say that the earlier report layers "
+                    "found beside it are ALL earlier reports of this season; its history is then counted again from them")
     ap.add_argument("--unit", default=None,
                     help="acres (default), hectares, rai, m2 or km2; with --previous: the previous workbook's unit")
     ap.add_argument("--utm", default=None, help="projected CRS for areas: 47N, 32647 or EPSG:32647 (default: "
@@ -6523,7 +9401,9 @@ def main(argv=None):
                     f"display: the cells hold the exact values")
     ap.add_argument("--workers", type=int, default=None, help="threads (default: all cores)")
     ap.add_argument("--ask", action="store_true", help="question-and-answer mode")
+    pc.safe_output()
     a = ap.parse_args(argv)
+    pc.start_run("Tool 3 (report to workbook)", __file__, VERSION)
     if a.language is not None and language_choice(a.language) is None:
         ap.error(f"--language: use en (English), th (Thai) or both, not {a.language!r}")
     if a.decimals is not None:
@@ -6533,6 +9413,7 @@ def main(argv=None):
             ap.error(f"--decimals: {e}")
     ask = a.ask or len(sys.argv if argv is None else argv) <= (1 if argv is None else 0)
     if ask:
+        res, problems, code = None, [], 0
         try:
             last = load_last_run()
             defaults = {}
@@ -6552,24 +9433,24 @@ def main(argv=None):
             if ans:
                 if a.language is not None:
                     ans["language"] = a.language
-                run(**ans, pivot=not a.no_pivot, workers=a.workers, report_kind=a.report_kind,
+                res = run(**ans, pivot=not a.no_pivot, workers=a.workers, report_kind=a.report_kind,
                     confirm_kind=ask_kind, empty_units=a.empty_units, confirm_empty=ask_empty, decimals=a.decimals)
-        except KeyboardInterrupt:
-            print("\nStopped.")
-        except SystemExit as e:
-            print(f"\n{e}" if e.code not in (None, 0) else "\nStopped.")
-        except UserError as e:
-            print(f"\nERROR: {e}")
-        except Exception as e:  # keep the window readable, no traceback for the analyst
-            print(f"\nERROR: {type(e).__name__}: {e}")
-        try:
-            input("\nPress Enter to close")
-        except EOFError:
-            pass
+        except (KeyboardInterrupt, SystemExit, UserError, Exception) as e:       # no traceback for the analyst
+            problems, code = pc.say_stop(e)
+        if res:
+            problems, code = result_problems(res)
+        pc.close_window(res, problems, code)
         return
+    if a.earlier_reports_complete and not a.previous:
+        ap.error("--earlier-reports-complete goes with --previous: give the path the lost workbook had")
     if not (a.boundary and a.report):
         ap.error("--boundary and --report are required (or run without arguments for questions)")
-    b_paths = as_paths(a.boundary)
+    try:
+        b_paths = as_paths(a.boundary)
+        a.report = str(pc.open_input(pc.clean_path(a.report), "report"))
+        a.fields = str(pc.open_input(pc.clean_path(a.fields), "field survey")) if a.fields else None
+    except UserError as e:
+        ap.error(str(e))
     multi = len(b_paths) > 1 or any(p.is_dir() for p in b_paths)
     _validate_cli(a, ap, b_paths)
     fields = split_list(a.levels)
@@ -6582,27 +9463,22 @@ def main(argv=None):
         if d is None:
             ap.error(f"--date: {hint}")
     else:
-        found = dates_in_name(report)
+        found, where = report_dates(report)
         if not found:
-            ap.error("--date is needed: the report file name holds no date (e.g. 2026-01-15, 15-01-2026 or 20260115)")
+            ap.error(f"--date is needed: the report file name holds no date ({report.name}; a date is e.g. 2026-01-15, 15-01-2026 "
+                     f"or 20260115). Add the date of the report, e.g. --date 2026-01-15")
         if len(found) > 1:
-            ap.error(f"--date is needed: the report file name holds {len(found)} dates "
-                     f"({', '.join(x.isoformat() for x in found)})")
+            ap.error(f"--date is needed: the report {where} holds {len(found)} dates "
+                     f"({', '.join(x.isoformat() for x in found)}). Add the right one, e.g. --date {found[-1].isoformat()}")
         d = found[0]
-    out = Path(pc.clean_path(a.out)) if a.out else report.with_name(report.stem + "_stats.xlsx")
-    if out.suffix.lower() != ".xlsx":
-        ap.error("--out must end with .xlsx")
-    if not out.parent.is_dir():
-        ap.error(f"--out: folder does not exist: {out.parent}")
+        print(f"NOTE: the report date {month_text(d)} is taken from the {where}.")
+    out = Path(pc.clean_path(a.out)) if a.out else pc.original(report).with_name(report.stem + "_stats.xlsx")
+    try:
+        out = pc.settle_output(out, exts=(".xlsx",))
+    except UserError as e:
+        ap.error(re.sub("^the output", "--out", str(e)) if str(e).startswith("the output ") else f"--out: {e}")
     unit, utm = a.unit, a.utm
     try:
-        if a.previous:
-            meta, _, _ = read_previous(Path(pc.clean_path(a.previous)))
-            unit = unit if unit is not None else meta["unit"]
-            utm = utm if utm is not None else meta["crs"]
-            if not titles and fields and not multi:
-                old = {x["field"]: x.get("title") for x in meta["levels"]}
-                titles = [old.get(f) or f for f in fields]
         if unit is not None:
             unit = pc.cli_unit(unit, ap)
         level_titles = titles if titles and not fields else None
@@ -6617,15 +9493,13 @@ def main(argv=None):
                   fields=Path(pc.clean_path(a.fields)) if a.fields else None, fields_layer=a.fields_layer,
                   field_id=a.field_id,
                   field_columns=[c for c in split_list(a.field_columns) if c] if a.field_columns is not None else None,
-                  language=a.language, decimals=a.decimals)
-        if res and (not res["check_ok"] or not (res.get("fields") or {}).get("check_ok", True)):
-            sys.exit(3)
-    except UserError as e:
-        print(f"ERROR: {e}", file=sys.stderr)
-        sys.exit(2)
-    except KeyboardInterrupt:
-        print("\nStopped.", file=sys.stderr)
-        sys.exit(130)
+                  language=a.language, decimals=a.decimals, season_titles=a.level_titles is None,
+                  earlier_complete=a.earlier_reports_complete)
+    except (KeyboardInterrupt, Exception) as e:
+        sys.exit(pc.stop_run(e))
+    problems, code = result_problems(res)
+    if pc.end_run(problems, code):
+        sys.exit(code)
 
 
 if __name__ == "__main__":

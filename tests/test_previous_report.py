@@ -7,6 +7,7 @@ from pathlib import Path
 import numpy as np
 import pyogrio.raw
 import pyproj
+import pytest
 import shapely
 from shapely.geometry import Polygon
 
@@ -64,7 +65,7 @@ def test_previous_sliver_stays_harvested():
     p = res["prev"]
     assert p["prev_changed"] == 1 and abs(p["prev_acres_moved"] - 10000 / ACRE) < 1e-4
     assert "Remaining in this run, made harvested" in txt and "Harvested area never goes back" in txt
-    assert "Difference" in txt and [x for x in txt.splitlines() if x.strip().startswith("Difference")][0].endswith("OK")
+    assert "Difference" in txt and [x for x in txt.splitlines() if x.strip().startswith("Difference")][0].endswith("%)  EQUAL")
 
 
 def test_new_pieces_join_the_harvested_next_to_them():
@@ -126,17 +127,16 @@ def test_previous_in_another_crs_and_dirty():
     assert same_set(g2[c2 == 82], [B(0, 150, 200, 200)], 0.05) and (c2 == 82).sum() == 1
     totals_ok(res, 40000)
     assert "232: 1" in txt and "only 82 counts as harvested" in txt
-    assert "NOTE: previous report:" in txt and "repaired" in txt
+    assert "FIXED: previous report:" in txt and "repaired" in txt
 
 
 def test_bad_previous_files_give_clear_errors():
     d = Path(tempfile.mkdtemp())
     l1, f2, r1 = first_and_second(d, [B(0, 0, 200, 196)])
     for prev, msg in ((write(d / "nofield.gpkg", [B(0, 150, 200, 200)]), "has no field 'predicted'"),
-                      (d / "r1.gpkg", "would replace the previous report"),
                       (f2, "is the same file as the FINAL layer"),
                       (d / "missing.gpkg", "previous report not found")):
-        out = d / "r1.gpkg" if "replace" in msg else d / "x.gpkg"
+        out = d / "x.gpkg"
         try:
             quiet(ppr.run, f2, l1, out, prev=prev, **KW)
             raise AssertionError("expected an error: " + msg)
@@ -160,16 +160,20 @@ def test_previous_outside_l1_is_not_used():
     pyogrio.raw.write(str(prev), geometry=shapely.to_wkb(np.array([B(1000, 0, 1100, 100), B(-500, 300, -400, 400)])),
                       field_data=[np.array([82, 82], dtype=np.int32)], fields=["predicted"], geometry_type="Polygon",
                       crs=CRS, driver="GPKG", layer="p")
-    res, txt = run(f2, l1, d / "r2.gpkg", prev=prev)
-    assert res["prev"]["prev_acres_moved"] == 0 and "no harvested polygon of the previous report lies on this L1" in txt
-    g, cls, _ = read_out(d / "r2.gpkg")
-    assert list(cls) == [81]
-    edge = d / "edge.gpkg"                              # only touches L1 along its edge: not on L1 either
-    pyogrio.raw.write(str(edge), geometry=shapely.to_wkb(np.array([B(200, 0, 300, 200)])),
-                      field_data=[np.array([82], dtype=np.int32)], fields=["predicted"], geometry_type="Polygon",
+    try:
+        run(f2, l1, d / "r2.gpkg", prev=prev)
+        raise AssertionError("expected an error")
+    except ppr.UserError as e:
+        assert "the report of another area" in str(e)
+    edge = d / "edge.gpkg"                              # its 82 only touches L1 along the edge: not on L1 either
+    pyogrio.raw.write(str(edge), geometry=shapely.to_wkb(np.array([B(200, 0, 300, 200), B(0, 0, 200, 200)])),
+                      field_data=[np.array([82, 81], dtype=np.int32)], fields=["predicted"], geometry_type="Polygon",
                       crs=CRS, driver="GPKG", layer="p")
     res, txt = run(f2, l1, d / "r3.gpkg", prev=edge)
-    assert res["prev"]["prev_outside"] == 1 and "no harvested polygon of the previous report lies on this L1" in txt
+    # this L1 is what that report left standing (its 81), so the harvested land must lie outside: the NOTE only
+    said = " ".join(txt.split())
+    assert res["prev"]["prev_outside"] == 1 and "an incremental report" in said
+    assert "no harvested polygon of the previous report lies on this L1" not in said
 
 
 def test_second_run_reuses_caches():
@@ -265,29 +269,33 @@ def test_holes_are_never_filled():
     assert res["prev"]["guard_pieces"] == 0 and "lie outside the previous harvested" not in txt
 
 
-def test_question_7_offers_the_last_output_for_a_new_report():
-    """Report 3 in question mode: Enter must take report 2's result, not report 1's."""
+@pytest.mark.parametrize("dated", [True, False])
+def test_question_7_offers_an_earlier_report_for_a_new_one(dated):
+    """Report 3 in question mode: Enter takes report 2's result when the names prove that it is earlier; else that result is
+    only named. Never report 1's."""
     import contextlib
     import io
     d = Path(tempfile.mkdtemp())
     l1, f2, r1 = first_and_second(d, [B(0, 0, 200, 196)])
     base = ["--workers", "2", "--max-memory-gb", "2", "--utm", "31N"]
+    r2, new = (d / "r_2026-01-20.gpkg", "f_2026-01-30.gpkg") if dated else (d / "r2.gpkg", "f3.gpkg")
     with contextlib.redirect_stdout(io.StringIO()):
-        ppr.main(["--final", str(f2), "--l1", str(l1), "--out", str(d / "r2.gpkg"), "--previous", str(r1)] + base)
-    f3 = write(d / "f3.gpkg", [B(0, 0, 200, 100)])
+        ppr.main(["--final", str(f2), "--l1", str(l1), "--out", str(r2), "--previous", str(r1)] + base)
+    f3 = write(d / new, [B(0, 0, 200, 100)])
     last = ppr.load_last_run()
     defaults = dict(final=last["final"], l1=last["l1"], out=last["out"], prev=last["prev"], last_out=last["out"])
     old = sys.stdin
-    sys.stdin = io.StringIO("".join(x + "\n" for x in [str(f3), str(l1)] + [""] * 8 + ["c"]))
+    sys.stdin = io.StringIO("".join(x + "\n" for x in [str(f3), str(l1)] + ([""] * 9 if dated else [""] * 7 + ["", "n", ""]) + ["c"]))
     try:
         _, txt = quiet(ppr.interactive, defaults)
     finally:
         sys.stdin = old
-    assert f"Enter = {d / 'r2.gpkg'} (the result of your last run)" in txt
-    assert f"previous    : {d / 'r2.gpkg'}" in txt and "Cancelled." in txt
+    assert (f"Enter = {r2} (an earlier harvest report, 20-01-2026)" in txt) == dated and "Cancelled." in txt
+    assert (f"previous    : {r2}" if dated else "previous    : none") in txt
+    assert (f"Your last run wrote {r2}." in txt) != dated
     # the remembered previous report was deleted: continuing asks the questions again
     ppr.save_last_run(dict(last, prev=str(d / "gone.gpkg")))
-    sys.stdin = io.StringIO("".join(x + "\n" for x in [""] * 12 + ["c"]))
+    sys.stdin = io.StringIO("".join(x + "\n" for x in [""] * 13 + ["c"]))
     try:
         _, txt = quiet(ppr.main, ["--ask"])
     finally:

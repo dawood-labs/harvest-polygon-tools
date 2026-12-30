@@ -143,7 +143,7 @@ def test_a_tiny_drop_shows_as_zero_and_is_not_flagged(tmp_path):
     fields = write(tmp_path / "f.gpkg", [B(200 * i, 0, 200 * i + 150, 150) for i in range(4)],
                    {"field_id": [f"F{i}" for i in range(4)]})
     res, txt, out = two_reports(tmp_path, ["Zone A", "Zone B", "Zone A", "Zone C"], shrink=0.01, fields=fields)
-    assert "went DOWN" not in txt                        # -0.0002 ac: zero at 2 decimals, no warning
+    assert "less harvest than before" not in txt                        # -0.0002 ac: zero at 2 decimals, no warning
     formulas_match_cached(out)
     wb = openpyxl.load_workbook(out, data_only=True)
     for ws in wb.worksheets[:-1]:
@@ -157,10 +157,10 @@ def test_a_tiny_drop_shows_as_zero_and_is_not_flagged(tmp_path):
     col = header.index("Crop Harvested on 15-01-2026") + 1
     row = next(r for r in st.iter_rows(min_row=3) if r[0].value == "Zone A" and r[1].value == "b0")
     assert row[col - 1].value == 0.0                     # unit 0: the tiny drop is written as 0
-    # a real drop (0.5 ac) is still shown, red and in the warning list
+    # a real drop (0.5 ac) is in the warning list (and the period shows 0)
     (tmp_path / "x").mkdir()
     _, txt2, out2 = two_reports(tmp_path / "x", ["Zone A", "Zone B", "Zone A", "Zone C"], shrink=20.0)
-    assert "went DOWN" in txt2
+    assert "less harvest than before" in txt2
 
 
 def test_complete_tile_uses_the_shown_rounding():

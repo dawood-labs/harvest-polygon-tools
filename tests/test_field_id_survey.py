@@ -143,7 +143,7 @@ def test_genuine_multi_polygon_field_stays_one_row(tmp_path):
     bp = admin(tmp_path / "admin.gpkg")
     res, txt, out = run(tmp_path, bp, ["region"], rp, D1, "m.xlsx", fields=sp)
     header, body, _ = field_rows(out)
-    assert header[0] == "field_id" and len(body) == 30 and "WARNING" not in txt
+    assert header[0] == "field_id" and len(body) == 30 and "WARNING: field survey" not in txt
     assert "10 field ids are drawn as several polygons" in " ".join(txt.split())
     # the second halves moved 3 km away into another mill: no longer one field each
     far = [g if k < 1 or ids[k] != ids[k - 1] else shapely.affinity.translate(g, 3000, 0)

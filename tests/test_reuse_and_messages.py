@@ -161,7 +161,7 @@ def test_pre_result_rows_same_basis():
         total = float(re.search(r"Total area\s+:\s+([\d,.]+) acres", txt).group(1).replace(",", ""))
         assert total == written
         file_sum = sum(a for _, a in read_wkb(d / "o.gpkg"))
-        assert ("adding up the area_ac column" in txt) == (abs(file_sum - total) > 0.001)
+        assert f"The field area_ac adds up to {file_sum:,.3f}" in " ".join(txt.split())
         rows[size] = first
     assert rows[0.0001] == rows[0.0002]
 
@@ -309,7 +309,7 @@ def test_post_wording():
     d = Path(tempfile.mkdtemp())
     f, l1 = post_case(d)
     ppr.save_last_run(dict(last, final=str(d / "gone.gpkg"), l1=str(l1), out=str(d / "p.gpkg")))
-    _, txt = piped(ppr.main, [str(f), "", "", "", "", "", "", "", "", "", "c"], ["--ask"])
+    _, txt = piped(ppr.main, [str(f), "", "", "", "", "", "", "", "", "", "", "c"], ["--ask"])
     assert "A previous run was found" not in txt and "Cancelled." in txt and "[final_harvest_final]" in txt
 
 
@@ -474,10 +474,10 @@ def test_result_block_wraps_each_line_once():
     paths = [r"C:\Users\analyst.name\Documents\Harvest Monitoring\Area 1\2026\ImageClassifier_remaining_cane",
              r"C:\Users\a\x_work", "D:\\" + "\\".join(["very long folder name"] * 6) + "\\out"]
     for p in paths:
-        rows = [("How the result was reached", "Polygons", "Acres"), ("  Written to the output", "28,246", "28,731.028")]
-        rows += pc.wrap_rows("Note: adding up the area_ac column of the file gives 28,731.001 acres (each polygon is "
+        rows = [("How the result was reached", "Polygons", "Acres"), ("  Written to the output", "12,345", "23,456.789")]
+        rows += pc.wrap_rows("Note: adding up the area_ac column of the file gives 23,456.750 acres (each polygon is "
                              "rounded to 3 decimals).")
-        files = [(f"  Output : {p}.shp   (56,703 polygons)",)]
+        files = [(f"  Output : {p}.shp   (12,345 polygons)",)]
         files += pc.cache_rows("Cache ", p + "_work", "72.5 MB", "A rerun that only changes the sliver size, the "
                                "projection or the output name reuses it and takes seconds. Safe to delete.")
         tl = pc.time_line({"plan": 1.0, "prepare L1": 4.6, "tiles": 11.3, "merge": 1.4, "write": 2.1}, 20.4,
@@ -519,7 +519,7 @@ def test_output_defaults_follow_the_input():
     f1, lp = post_case(d / "old")
     f2, _ = post_case(d / "new")
     prev = {"final": str(f1), "l1": str(lp), "out": str(d / "old" / "test_output_harvest_final_2.shp"), "utm": "EPSG:32631"}
-    ans = [str(f2), str(lp), "", "", "", "", "", "", "", "", "", "c"]
+    ans = [str(f2), str(lp), "", "", "", "", "", "", "", "", "", "", "c"]
     _, txt = piped(ppr.interactive, ans, prev)
     assert f"3) Output folder [{d / 'new'}]" in txt and "Output name [final_harvest_final]" in txt and "(.geojson)  [1]:" in txt
     _, txt = piped(ppr.interactive, [str(f1)] + ans[1:], prev)
@@ -544,8 +544,8 @@ def test_edit_at_start_in_both_tools():
     # Tool 2: the same; then cancel in the second round
     d = Path(tempfile.mkdtemp())
     f, lp = post_case(d)
-    first = [str(f), str(lp), str(d), "post_out", "2", "", "rai", "y", "0.3", str(f), "n"]
-    done, txt = piped(pc.ask_all, first + [""] * 10 + ["c"], ppr.interactive, {})
+    first = [str(f), str(lp), str(d), "post_out", "2", "", "rai", "y", "0.3", str(f), "", "n"]
+    done, txt = piped(pc.ask_all, first + [""] * 11 + ["c"], ppr.interactive, {})
     second = txt.split("Edit: every question")[1]
     for shown in (f"[{f}]", f"[{lp}]", "[post_out]", "name [3]", "pieces <= 0.3 rai", f"or none) [{f}]"):
         assert shown in second, (shown, second)

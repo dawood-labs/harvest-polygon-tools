@@ -474,7 +474,7 @@ def test_disk_space_and_failed_swap(monkeypatch=None):
     before = (d / "o.dbf").read_bytes()
 
     def locked(src, dst):                       # the .dbf of the old output is locked
-        if str(dst).endswith("o__old.dbf"):
+        if "o__old_" in str(dst) and str(dst).endswith(".dbf"):
             raise PermissionError("locked")
         return real_replace(src, dst)
     pc.os.replace = locked

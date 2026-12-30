@@ -1,6 +1,6 @@
 numpy
 rasterio
-shapely>=2.0
+shapely>=2.0        # 2.1 or newer is recommended
 pyogrio
 pyproj
 openpyxl

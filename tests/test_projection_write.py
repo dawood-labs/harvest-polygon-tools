@@ -133,7 +133,7 @@ def check_saved(seed):
     assert rows["Total (81 + 82)"][0] == len(g) and abs(rows["Total (81 + 82)"][1] - total / ACRE) < 0.0015
     assert f"({len(g):,} polygons)" in txt
     diff = [x for x in txt.splitlines() if x.strip().startswith("Difference")]
-    assert diff and diff[0].rstrip().endswith("OK"), txt
+    assert diff and diff[0].rstrip().endswith("%)  EQUAL"), txt
     return txt
 
 
@@ -158,15 +158,35 @@ def _summary(saved81, saved82, n81, n82, col81, col82, ul=1000.0):
 def test_rounding_note_and_real_difference_check():
     # rounding only: the column adds up to 1,000.9 acres for 4,000 polygons, the polygons to 1,000.0
     txt = _summary(700.0, 300.0, 3000, 1000, 700.6, 300.3)
-    assert "Difference 0.000 (0.0000 %) OK" in txt and "Note: adding up the area_ac column" in txt
+    assert "Difference 0.000 (0.0000 %) EQUAL" in txt and "The field area_ac adds up to" in txt
     assert "+0.900" in txt and "never more than 2.000" in txt and "CHECK" not in txt
     # the saved polygons cover 4 acres more than L1: a CHECK, even though 4 acres is less than
     # 9,956 polygons x 0.0005 acres of rounding
     txt = _summary(702.0, 302.0, 3015, 6941, 702.1, 302.06)
-    assert "Difference 4.000 (0.4000 %) CHECK" in txt, txt
+    assert "Difference 4.000 (0.4000 %) NOT EQUAL" in txt, txt
     assert "CHECK: adding up the area_ac column" in txt and "is a real difference from L1, not rounding" in txt
     assert "WARNING: the polygons in the saved file differ from the area of L1 by +4.000 acres" in txt
-    assert "Saved file" in txt and "1,004.000" in txt
+    assert "Final total (81 + 82)" in txt and "1,004.000" in txt
+
+
+def test_polygons_that_nearly_touch_themselves_keep_their_area():
+    """A vertex on a long straight edge (a cut along a cloud edge) leaves a gap of about 1e-12 m. The polygon is
+    valid; more vertices on its edges must not cost area (the GEOS densifier returned such polygons empty)."""
+    rng, geoms = np.random.default_rng(7), []
+    while len(geoms) < 400:
+        x, y = rng.uniform(400_000, 600_000), rng.uniform(1_500_000, 1_900_000)
+        dx, dy, t = rng.uniform(60, 300), rng.uniform(-90, 90), rng.uniform(0.2, 0.8)
+        p = Polygon([(x, y), (x + t * dx, y + t * dy), (x + t * dx + 9, y - 200), (x + dx + 40, y - 200), (x + dx, y + dy)])
+        if p.is_valid:
+            geoms.append(p)
+    g = np.array(geoms, dtype=object)
+    for metres in (25, 5):
+        d = ppr.densify(g, CRS, metres)
+        assert np.abs(shapely.area(d) - shapely.area(g)).max() < 1e-6
+        assert shapely.get_num_coordinates(d).min() > 5
+    ring = shapely.box(0, 0, 100, 100).difference(shapely.box(20, 20, 50, 50))         # holes stay holes
+    d = ppr.densify(np.array([ring, shapely.box(0, 0, 10, 10)], dtype=object), CRS, 25)
+    assert shapely.get_num_interior_rings(d).tolist() == [1, 0] and shapely.equals(d[0], ring)
 
 
 if __name__ == "__main__":

@@ -161,7 +161,9 @@ def test_failed_write_next_to_the_script_falls_back_to_home(monkeypatch, tmp_pat
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.delenv("HARVEST_TOOLS_STATE_DIR")
     monkeypatch.setattr(pc, "_NOTED", set())
-    real = pc._write_json
+    real, root = pc._write_json, tmp_path / "tools"          # (never the folder of the repository: its records are real)
+    root.mkdir()
+    monkeypatch.setattr(mod, "__file__", str(root / Path(mod.__file__).name))
 
     def fail_next_to_script(path, obj):
         if ".harvest_tools" in str(path):
@@ -169,12 +171,12 @@ def test_failed_write_next_to_the_script_falls_back_to_home(monkeypatch, tmp_pat
         return real(path, obj)
 
     monkeypatch.setattr(pc, "_write_json", fail_next_to_script)
-    assert os.access(ROOT, os.W_OK)
+    assert os.access(root, os.W_OK)
     mod.save_last_run(rec)
     mod.save_last_run(rec)
     out = capsys.readouterr().out
     assert out.count("NOTE: cannot save the last-run record") == 1
-    assert f"NOTE: cannot save the last-run record next to the script ({ROOT.resolve()}); using " \
+    assert f"NOTE: cannot save the last-run record next to the script ({root.resolve()}); using " \
            f"{home / home_dir / 'last_run.json'} instead." in out
     assert (home / home_dir / "last_run.json").is_file()
     assert mod.load_last_run()["out"] == "o"          # this folder gets its own memory back

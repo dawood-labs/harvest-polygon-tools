@@ -238,7 +238,8 @@ def test_old_records_and_work_folders_without_unit():
     _, scr = quiet(pc.describe_last, last)
     assert "unit        : acres" in scr and "remove below 0.2 acres" in scr
     pc.save_last_run(dict(last, answers=dict(last["answers"], unit="rai")))
-    _, txt = piped(pc.main, ["n"] + [""] * 8 + ["", "", "", "c"], ["--ask"])
+    (code, txt), _ = piped(exits, ["n"] + [""] * 8 + ["", "", "", "c"], pc.main, ["--ask"])    # (the answers run out)
+    assert code == 2 and "RESULT: NOT OK: input ended" in txt
     assert "Choose a number or type the name [3]:" in txt and "Minimum area in rai [0.506 = 0.2 acres]:" in txt
     _, scr = quiet(ppr.describe_last, {"final": "f", "l1": "l", "out": "o", "utm": "EPSG:32631",
                                        "answers": {"rule": True, "sliver_acres": 0.2}, "status": "finished"})
@@ -298,9 +299,9 @@ def test_percent_columns_add_up_and_fit_in_every_unit():
             assert 99.9 <= sum(parts) <= 100.1, rows
             head = [x for x in block if x.startswith("How the result")][0]
             assert head.endswith("% of area") and pc.UNIT_BY_KEY[key].header in head
-    st = {"acres81": 31_260_373.3, "acres82": 9_084_749.1, "l1_union_acres": 40_345_122.4, "n81": 2_820_800,
-          "n82": 1_907_300, "pieces": 19_471_700, "touching": 17_781_800, "absorbed": 17_564_400,
-          "absorbed_acres": 2_529_345.0, "noise_overlay": 5655, "noise": 0, "noise_overlay_m2": 1.0,
+    st = {"acres81": 30_000_000.3, "acres82": 10_000_000.1, "l1_union_acres": 40_000_000.4, "n81": 2_800_000,
+          "n82": 1_900_000, "pieces": 19_000_000, "touching": 17_000_000, "absorbed": 16_000_000,
+          "absorbed_acres": 2_520_000.0, "noise_overlay": 5000, "noise": 0, "noise_overlay_m2": 1.0,
           "l1_overlap_groups": 0, "trimmed_82_pieces": 0}
     for key in pc.UNIT_BY_KEY:
         _, txt = quiet(ppr.print_summary, st, {}, {"rule": True, "sliver_acres": 0.2, "classes": "both", "unit": key},
@@ -375,7 +376,7 @@ def test_dirty_inputs_tool1():
     l1 = _dirty(L1_BOXES + [shapely.box(4.0010, 0.9900, 4.0030, 0.9950)], True)
     r, lp = small_raster(d, "l1.gpkg", l1, geometry_type="Unknown")
     res, txt = quiet(pc.run, r, lp, d / "o.gpkg", workers=2, max_memory_gb=1)
-    note = [x for x in txt.splitlines() if x.startswith("NOTE: L1:")]
+    note = [x for x in txt.splitlines() if x.startswith("FIXED: L1:")]
     assert note, txt
     for part in ("1 null geometry ignored", "2 lines ignored", "1 point ignored", "1 zero-area polygon ignored",
                  "made 2D", "invalid polygon", "split into single polygons"):
@@ -392,11 +393,11 @@ def test_dirty_inputs_tool2():
     write(d / "ld.gpkg", _dirty(lg, False), CRS)
     res, txt = quiet(ppr.run, d / "fd.gpkg", d / "ld.gpkg", d / "o.gpkg", workers=2, max_memory_gb=1, utm="31N")
     for what in ("L1", "FINAL"):
-        note = [x for x in txt.splitlines() if x.startswith(f"NOTE: {what}:")]
+        note = [x for x in txt.splitlines() if x.startswith(f"FIXED: {what}:")]
         assert note and "1 null geometry ignored" in note[0] and "1 point ignored" in note[0], (what, txt)
     assert "overlaps between polygons resolved" in txt or "overlap between polygons resolved" in txt
     assert_clean_output(res["written"]) and res["geometry_ok"]
-    assert "OK" in [x for x in txt.splitlines() if "Difference" in x][0]
+    assert "EQUAL" in [x for x in txt.splitlines() if "Difference" in x][0]
 
 
 def test_forced_repair_path_shows_rows_and_exit_code(monkeypatch=None):
@@ -422,7 +423,7 @@ def test_forced_repair_path_shows_rows_and_exit_code(monkeypatch=None):
     assert "Before saving:" in block and "repeated vertices cleaned" in block
     assert_clean_output(res["written"]) and res["geometry_ok"]
     orig_check = pc.geometry_check
-    pc.geometry_check = lambda p, progress=True: dict(orig_check(p), invalid=1, invalid_reasons=["Self-intersection"])
+    pc.geometry_check = lambda p, **kw: dict(orig_check(p), invalid=1, invalid_reasons=["Self-intersection"])
     try:
         code, txt = exits(ppr.main, ["--final", str(f), "--l1", str(lp), "--out", str(d / "x.gpkg"), "--utm", "31N",
                                      "--workers", "2", "--max-memory-gb", "1"])
@@ -502,7 +503,7 @@ def test_geojson_without_crs_dirty_and_broken_files():
                          [4.004, 0.99, 1], [4.005, 0.99, 1], [4.005, 0.991, 1], [4.004, 0.991, 1], [4.004, 0.99, 1]]]}}]
     (d / "dirty.json").write_text(json.dumps({"type": "FeatureCollection", "features": dirty}))
     res, txt = quiet(pc.run, r, d / "dirty.json", d / "b.gpkg", workers=2, max_memory_gb=1)
-    note = [x for x in txt.splitlines() if x.startswith("NOTE: L1:")][0]
+    note = [x for x in txt.splitlines() if x.startswith("FIXED: L1:")][0]
     assert "1 null geometry ignored" in note and "1 point ignored" in note and "made 2D" in note
     assert_clean_output(d / "b.gpkg")
     (d / "empty.geojson").write_text(json.dumps({"type": "FeatureCollection", "features": []}))

@@ -303,7 +303,7 @@ def test_question_mode():
     f = write(d / "f.gpkg", [B(0, 0, 200, 196)])
     l1 = write(d / "l1.gpkg", [B(0, 0, 200, 200)])
     answers = ["& '" + str(f).replace("/", "\\") + "'", '"' + str(l1) + '"', str(d / "new"), "", "bad:name", "q", "4", "2",
-               "", "", "", "0.1", "", "c"]
+               "", "", "", "0.1", "", "", "c"]
     old = sys.stdin
     sys.stdin = io.StringIO("".join(a + "\n" for a in answers))
     try:
@@ -312,6 +312,7 @@ def test_question_mode():
         sys.stdin = old
     assert res is None and "Cancelled." in txt and "1) UTM 31N" in txt and "pieces <= 0.1 acres" in txt
     assert "7) Previous report" in txt and "previous    : none (first report)" in txt
+    assert "8) Cloud polygons" in txt and "cloud       : none" in txt
     assert "Create it?" in txt and (d / "new").is_dir() and "Windows rule" in txt
     assert "Type 1 (shapefile), 2 (GeoPackage) or 3 (GeoJSON)." in txt
     assert "[f_harvest_final]" in txt and str(d / "new" / "q.gpkg") in txt and "2 GB" in txt
@@ -354,7 +355,7 @@ def test_result_block_and_summary_line():
     nt, at = (_num(x) for x in rows["Total (81 + 82)"])
     assert n81 + n82 == nt and abs(a81 + a82 - at) < 0.0015
     area = [x for x in txt.splitlines() if x.strip().startswith("Difference")]
-    assert area and area[0].rstrip().endswith("OK") and "Area check" in txt and "Time     :" in txt
+    assert area and area[0].rstrip().endswith(" EQUAL") and "NOT EQUAL" not in txt and "Area check" in txt and "Time     :" in txt
     _, txt2, _ = run_case(final, l1, d=d, sliver_acres=0.2, same_inputs=True, summary_line=True)
     assert "SUMMARY class 81" in txt2 and "already up to date" in txt2 and "RESULT" in txt2
     _, txt3, _ = run_case(final, l1, d=d, sliver_acres=0.2, rule=False, classes="81", same_inputs=True)
